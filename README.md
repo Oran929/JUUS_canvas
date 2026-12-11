@@ -4,18 +4,26 @@ Juu Studio Canvas 是运行在自己电脑上的设计画布。把原稿和生�
 
 ## 下载与安装
 
-| 系统 | 安装包 | 打开方式 |
-| --- | --- | --- |
-| macOS（Apple Silicon、Intel） | [下载 Mac 版](https://github.com/Oran929/JUUS_canvas/releases/latest/download/Juu-Studio-Canvas-macOS.zip) | 解压，把 `Juu Studio Canvas.app` 拖入「应用程序」，双击打开。 |
-| Windows x64 | [下载 Windows 版](https://github.com/Oran929/JUUS_canvas/releases/latest/download/Juu-Studio-Canvas-Windows.zip) | 完整解压后双击 `Install.cmd`。以后从开始菜单打开「Juu Studio Canvas」。 |
+下面的下载链接始终指向最新正式版，可以直接下载。版本说明和旧版安装包见[发布页](https://github.com/Oran929/JUUS_canvas/releases)。
 
-安装版会在浏览器里打开本机画布。要使用 AI 功能，在同一台电脑安装并登录对应的 AI 客户端。查看版本说明或下载旧版可到[发布页](https://github.com/Oran929/JUUS_canvas/releases)。
+### Mac 安装与启动
+
+下载安装包并解压，把 `Juu Studio Canvas.app` 拖入「应用程序」。覆盖旧版前先退出画布，再替换原应用。双击打开后，画布会在浏览器中启动。以后也可以按 ⌘ 空格，搜索「Juu Studio Canvas」打开。Apple 芯片和 Intel Mac 使用同一安装包，启动器要求 macOS 11 或更新版本。[下载 Mac 版](https://github.com/Oran929/JUUS_canvas/releases/latest/download/Juu-Studio-Canvas-macOS.zip)
 
 Mac 安装包采用本地签名，尚未经过 Apple 公证。首次打开时若出现「无法验证开发者」提示，可先核对是否从本仓库的发布页下载，再参考 [Apple 的说明](https://support.apple.com/zh-cn/102445)。
 
+### Windows 安装与启动
+
+在 Windows x64 上，先关闭已运行的画布服务窗口，右键点击安装包，选择「全部解压」，再双击解压目录里的 `Install.cmd`。安装完成后，画布会在浏览器中启动。以后从开始菜单打开「Juu Studio Canvas」。使用期间保留服务窗口，关闭窗口即可退出。[下载 Windows 版](https://github.com/Oran929/JUUS_canvas/releases/latest/download/Juu-Studio-Canvas-Windows.zip)
+
+## 第一次使用画布
+
+1. 在本机安装并登录一个 AI 工具。使用 Codex CLI 时，在终端运行 `codex login` 登录自己的 ChatGPT 账号。使用 Antigravity CLI 时，运行 `agy` 并登录自己的 Google 账号。
+2. 在画布中新建项目，导入底稿或参考图。打开 Agent 面板，选择已登录的工具，可以先讨论方向，再输入想生成或修改的画面。AI 请求使用该账号的额度。
+
 ## 自动更新
 
-从 GitHub 下载的正式版内置工作室仓库地址。每次完整启动时，画布通过 HTTPS 查询 GitHub 标记为 Latest 的正式版本，检查版本号和 GitHub 记录的更新包 SHA-256，校验通过后在本机启用。GitHub 暂时无法访问时，已安装的画布和已缓存的更新仍可使用。退出画布应用或服务，再重新打开，就会检查新版本。
+从 GitHub 下载的正式版内置工作室仓库地址。每次完整启动时，画布通过 HTTPS 查询 GitHub 标记为 Latest 的正式版本，检查版本号和 GitHub 记录的更新包 SHA-256，校验通过后在本机启用。GitHub 暂时无法访问时，已安装的画布和已缓存的更新仍可使用。刷新浏览器会继续使用当前版本。要检查更新，退出画布应用或服务，再重新打开。
 
 已有 1.0 或 1.1.0 的用户需要先安装一次本页提供的新版。曾手动配置本地更新目录的电脑会继续优先使用该目录。如需切换到 GitHub，退出画布，把应用数据目录里的 `update-source.txt` 重命名为 `update-source.local.txt`，再重新打开。工程和 AI 登录与程序更新分开保存。
 
