@@ -1,3 +1,8 @@
 features/sketch.py
 features/sketch_macos.js
 features/reference_sheet_macos.js
+assets/handoff.js
+assets/handoff.css
+assets/handoff-review.js
+assets/handoff-review.css
+assets/handoff-export.js

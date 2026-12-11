@@ -29,6 +29,7 @@ jobs:
               raise SystemExit("The pushed tag must equal v followed by VERSION")
           PY
       - run: python3 -m unittest discover -s tests -v
+      - run: node --test tests/test_handoff_review.js
       - name: Package the verified update
         run: python3 distribution/publish_update.py --version "${GITHUB_REF_NAME#v}" --output dist/update
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

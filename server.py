@@ -6,7 +6,6 @@ import errno
 import filecmp
 import hashlib
 import json
-import math
 import mimetypes
 import os
 import re
@@ -45,6 +44,7 @@ IMAGE_LIMIT = 48 * 1024 * 1024
 GENERATION_PROMPT_LIMIT = 1024 * 1024  # Bytes, including multi-byte UTF-8.
 REFERENCE_PROMPT_LIMIT = 32000
 SKETCH_FORM_LIMIT = 2 * 1024 * 1024
+HANDOFF_VIEWS = ("front", "top", "left", "right", "back")
 PROVIDERS = {"Codex": codex_provider, "Antigravity": agy_provider}
 PROVIDER_HINTS = {
     "Codex": "请确认已安装 Codex CLI，并在终端用 codex login 登录 ChatGPT 账号。",
@@ -139,6 +139,60 @@ def clean_text(value, limit, name):
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
         raise RequestError(400, f"请填写{name}（最多 {limit} 字）。")
     return value.strip()
+
+
+def handoff_mark_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", value):
+        raise RequestError(400, "交接标注编号无效。")
+    return value
+
+
+def handoff_point(point):
+    if not isinstance(point, dict):
+        raise RequestError(400, "交接标注缺少图片位置。")
+    coords = {k: point.get(k) for k in ("x", "y")}
+    if any(type(n) not in (int, float) or not 0 <= n <= 1 for n in coords.values()):
+        raise RequestError(400, "交接标注须位于图片内。")
+    return coords
+
+
+def checked_handoff_mark(raw):
+    if not isinstance(raw, dict):
+        raise RequestError(400, "请提供一条交接标注。")
+    key = handoff_mark_id(raw.get("id"))
+    kind, status, view = (raw.get(k) for k in ("kind", "status", "view"))
+    if kind not in ("dimension", "question") or status not in ("pending", "confirmed"):
+        raise RequestError(400, "请选择有效的标注类型和确认状态。")
+    if view not in (*HANDOFF_VIEWS, "reference", "bottom", "section"):
+        raise RequestError(400, "请选择有效的视图。")
+    mark = dict(id=key, kind=kind, status=status, view=view,
+                title=clean_text(raw.get("title"), 240, "标注名称"), **handoff_point(raw))
+    if raw.get("end") is not None:
+        if kind != "dimension":
+            raise RequestError(400, "只有尺寸标注可设置测量终点。")
+        mark["end"] = handoff_point(raw["end"])
+    if raw.get("axis") is not None:
+        if kind != "dimension" or raw["axis"] not in ("width", "depth", "height"):
+            raise RequestError(400, "总尺寸可标为宽、深或高。")
+        mark["axis"] = raw["axis"]
+    if "sourceNodeId" in raw:
+        mark["sourceNodeId"] = clean_text(raw["sourceNodeId"], 120, "来源图片编号")
+    value = raw.get("value")
+    if value is not None:
+        if (kind != "dimension" or raw.get("unit", "mm") != "mm"
+                or type(value) not in (int, float) or not 0 <= value <= sys.float_info.max):
+            raise RequestError(400, "尺寸值须为有效的非负毫米数。")
+        if "axis" in mark and value == 0:
+            raise RequestError(400, "总宽、总深和总高须大于零。")
+        mark["value"] = value
+    elif kind == "dimension" and status == "confirmed":
+        raise RequestError(400, "请填写已确认的尺寸值（毫米）。")
+    note = raw.get("note", "")
+    if not isinstance(note, str) or len(note) > 2000:
+        raise RequestError(400, "标注说明须为 2000 字以内的文本。")
+    if note.strip():
+        mark["note"] = note.strip()
+    return mark
 
 
 def reference_regions(record):
@@ -357,6 +411,71 @@ class Canvas:
                 self.save(dict(self.state, referencePrompt=value))
             return {"projectId": self.project_id, "referencePrompt": value}
 
+    def handoff_node(self, form):
+        if form.get("projectId") != self.project_id:
+            raise RequestError(400, "请指定标注所在的画布工程。")
+        node_id = form.get("nodeId")
+        if not isinstance(node_id, str) or not node_id:
+            raise RequestError(400, "请指定标注所在的图片版本。")
+        return self.node(node_id)
+
+    def set_handoff_mark(self, form):
+        if form.get("remove") is True:
+            key = handoff_mark_id(form.get("id"))
+            mark = None
+        else:
+            mark = checked_handoff_mark(form.get("mark"))
+            key = mark["id"]
+        with self.lock:
+            node = self.handoff_node(form)
+            node_id = node["id"]
+            if mark and "sourceNodeId" in mark:
+                self.node(mark["sourceNodeId"])
+            marks = node.get("handoffMarks", [])
+            current = next((item for item in marks if item["id"] == key), None)
+            if current != mark:
+                if "previousMark" in form and current != form["previousMark"]:
+                    raise RequestError(409, "此标注已在其他窗口修改，请重新查看后再保存。")
+                if current is None:
+                    marks = [*marks, mark]
+                elif mark is None:
+                    marks = [item for item in marks if item["id"] != key]
+                else:
+                    marks = [mark if item["id"] == key else item for item in marks]
+                nodes = [dict(n, handoffMarks=marks) if n["id"] == node_id else n for n in self.state["nodes"]]
+                self.save(dict(self.state, nodes=nodes))
+            return {"projectId": self.project_id, "nodeId": node_id, "handoffMarks": marks}
+
+    def set_handoff_view(self, form):
+        view = form.get("view")
+        if view not in HANDOFF_VIEWS or "frame" not in form:
+            raise RequestError(400, "请指定五视图的方向和外轮廓框。")
+        raw = form["frame"]
+        with self.lock:
+            node = self.handoff_node(form)
+            frame = None
+            if raw is not None:
+                frame = self.box(raw)
+                source_id = clean_text(raw.get("sourceNodeId"), 120, "来源图片编号")
+                self.node(source_id)
+                evidence = raw.get("evidence")
+                if evidence not in ("visible", "inferred", "verified"):
+                    raise RequestError(400, "请选择视图依据。")
+                frame.update(sourceNodeId=source_id, evidence=evidence)
+            views = node.get("handoffViews", {})
+            current = views.get(view)
+            if current != frame:
+                if "previousFrame" in form and current != form["previousFrame"]:
+                    raise RequestError(409, "此视图已在其他窗口修改，请重新查看后再保存。")
+                views = views.copy()
+                if frame is None:
+                    del views[view]
+                else:
+                    views[view] = frame
+                nodes = [dict(n, handoffViews=views) if n["id"] == node["id"] else n for n in self.state["nodes"]]
+                self.save(dict(self.state, nodes=nodes))
+            return {"projectId": self.project_id, "nodeId": node["id"], "handoffViews": views}
+
     def next_root_label(self, nodes):
         used = {n["label"] for n in nodes}
         for i in range(26):
@@ -416,7 +535,7 @@ class Canvas:
         if not isinstance(value, dict):
             raise RequestError(400, "选框格式有误。")
         coords = [value.get(field) for field in ("x", "y", "w", "h")]
-        if any(type(c) not in (int, float) or not math.isfinite(c) or c < 0 or c > 1 for c in coords):
+        if any(type(c) not in (int, float) or not 0 <= c <= 1 for c in coords):
             raise RequestError(400, "参考框超出了图片边界。")
         x, y, w, h = coords
         if not w or not h or x >= 1 or y >= 1 or x + w > 1.000001 or y + h > 1.000001:
@@ -620,7 +739,9 @@ class Canvas:
         with self.lock:
             state = self.refresh().copy()
             state.setdefault("referencePrompt", "")
-            state["nodes"] = [dict(n, url=f"/images/{self.project_id}/{n['id']}") for n in state.get("nodes", [])]
+            state["nodes"] = [dict(n, url=f"/images/{self.project_id}/{n['id']}",
+                                   handoffMarks=n.get("handoffMarks", []), handoffViews=n.get("handoffViews", {}))
+                              for n in state.get("nodes", [])]
             state["turns"] = [dict(t, reply=self.live_replies.get(t["id"], t["reply"]))
                               for t in state.get("turns", [])]
             state["providers"] = availability
@@ -1038,6 +1159,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(project.upload(key, self.body(IMAGE_LIMIT), self.headers.get_content_type()))
         if path == "/api/project/rename":
             return self.json(workspace.rename_project(self.form()))
+        if path == "/api/handoff/mark":
+            form = self.form()
+            return self.json(workspace.request_project(form).set_handoff_mark(form))
+        if path == "/api/handoff/view":
+            form = self.form()
+            return self.json(workspace.request_project(form).set_handoff_view(form))
         if path == "/api/projects/reference-prompt":
             # A compare-and-save request can contain two JSON-escaped Unicode prompts.
             form = self.form(2 * REFERENCE_PROMPT_LIMIT * 12 + 1024)

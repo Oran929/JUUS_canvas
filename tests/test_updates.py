@@ -29,7 +29,11 @@ PAYLOAD_FILES = {
     "variant_plan.py", "index.html", "studio.js", "board.js", "ambient.js",
     "board.css", "studio.css",
 }
-CANVAS_FEATURES = {"features/sketch.py", "features/sketch_macos.js", "features/reference_sheet_macos.js"}
+CANVAS_FEATURES = {
+    "features/sketch.py", "features/sketch_macos.js", "features/reference_sheet_macos.js",
+    "assets/handoff.js", "assets/handoff.css", "assets/handoff-review.js",
+    "assets/handoff-review.css", "assets/handoff-export.js",
+}
 BASE_VERSION = "1.1.0"
 PROCESS_ENTRY = """
 import sys

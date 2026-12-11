@@ -86,7 +86,7 @@ let state = { projectId: "default", project: "正在打开…", projects: [], no
 let mode = "select", activeTask = null, online = false;
 let renamingProject = false, projectMenuOpen = false, agentMenuOpen = false;
 let logSignature = "", logAgent = null;
-let requestedCompare = new URLSearchParams(location.hash.slice(1)).get("compare");
+let requestedCompare = null, pendingProjectChange = null;
 let signature = "", readCounter = 0, renderedCounter = 0, toastTimer;
 let editPlacement = null, editReference = null, placementAspect = 1, editDrag = null, composeEpoch = 0;
 const imageCache = new Map();
@@ -273,12 +273,12 @@ function updateSketch(strokes) {
 const board = new window.StudioBoard($("stage"), {
   onBase(id) {
     if (!nodeFor(id)) return;
-    selectBase(id); mode = "select"; activeTask = null; clearCompareLink();
+    selectBase(id); mode = "select"; activeTask = null; clearCanvasLink();
     saveDraft(); render();
   },
   onAgent(id) {
     if (nodeFor(id)) {
-      selectBase(id); mode = "select"; activeTask = null; clearCompareLink();
+      selectBase(id); mode = "select"; activeTask = null; clearCanvasLink();
       saveDraft(); render();
     }
     setAgentOpen(true, { focusInput: true });
@@ -542,30 +542,43 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
   return { previous, switched };
 }
 
-async function switchProject(projectId) {
+function changeProject(path, payload, onOpen) {
+  // Switching changes the server's active project. Order writes and discard older poll results.
+  renderedCounter = ++readCounter;
+  const previous = pendingProjectChange || Promise.resolve();
+  const change = previous.then(async () => {
+    try {
+      const next = await post(path, payload);
+      if (pendingProjectChange !== change) return;
+      applyProjectSnapshot(next, { resetView: true });
+      connection(true);
+      await onOpen(next);
+    } catch (error) {
+      if (pendingProjectChange === change) notify(error.message);
+    }
+  }).finally(() => {
+    if (pendingProjectChange === change) pendingProjectChange = null;
+  });
+  pendingProjectChange = change;
+  return change;
+}
+
+function switchProject(projectId) {
   setProjectMenuOpen(false);
-  try {
-    const next = await post("/api/projects/switch", { projectId });
-    renderedCounter = ++readCounter;
-    applyProjectSnapshot(next, { resetView: true });
+  return changeProject("/api/projects/switch", { projectId }, next => {
+    clearCanvasLink();
     notify("已切换到项目「" + (next.project || "未命名项目") + "」");
-  } catch (error) {
-    notify(error.message);
-  }
+  });
 }
 
 async function createNewProject(name) {
   const clean = (name || "").trim();
   if (!clean) return;
   setProjectMenuOpen(false);
-  try {
-    const next = await post("/api/projects", { name: clean });
-    renderedCounter = ++readCounter;
-    applyProjectSnapshot(next, { resetView: true });
+  return changeProject("/api/projects", { name: clean }, next => {
+    clearCanvasLink();
     notify("已新建项目「" + next.project + "」");
-  } catch (error) {
-    notify(error.message);
-  }
+  });
 }
 
 async function uploadCanvasImage(file) {
@@ -589,6 +602,7 @@ async function uploadCanvasImage(file) {
     owner.references = [];
     saveDraft(owner);
     if (draft === owner && nodeFor(node.id)) {
+      clearCanvasLink();
       render();
       board.focus(node.id);
     }
@@ -621,6 +635,7 @@ function render() {
     baseRow.append(meta);
   }
   $("pickRef").disabled = !state.nodes.length;
+  $("handoff").disabled = !base;
   renderReferences();
   renderAgentMenu();
   $("instructionLabel").textContent = "给 " + draft.agent + " 发消息";
@@ -630,6 +645,7 @@ function render() {
   if ($("taskDialog").open) renderTask();
 }
 async function refresh() {
+  if (pendingProjectChange) return;
   const counter = ++readCounter;
   try {
     const next = await request("/api/state");
@@ -638,6 +654,8 @@ async function refresh() {
     const sig = JSON.stringify(next);
     if (sig !== signature) {
       const { previous } = applyProjectSnapshot(next);
+      const linkedProject = new URLSearchParams(location.hash.slice(1)).get("project");
+      if (linkedProject && linkedProject !== next.projectId && previous.projectId === linkedProject) clearCanvasLink();
       for (const task of next.tasks) {
         if (task.status === "completed" && previous.tasks.some(t => t.id === task.id && t.status === "pending")) {
           notify("版本 " + nodeLabel(task.resultId) + " 已接到 " + nodeLabel(task.baseId) + " 下方。");
@@ -654,9 +672,10 @@ async function refresh() {
     }
   }
 }
-function focusNode(id) {
+function focusNode(id, { keepLink = false } = {}) {
   if (!nodeFor(id)) return;
-  selectBase(id); mode = "select"; activeTask = null; clearCompareLink();
+  selectBase(id); mode = "select"; activeTask = null;
+  if (!keepLink) clearCanvasLink();
   saveDraft(); render(); board.focus(id);
 }
 function renderHistory() {
@@ -668,7 +687,13 @@ function renderHistory() {
     meta.append(element("strong", node.label + " · " + nameFor(node)), element("small", node.parentId ? "底稿 " + nodeLabel(node.parentId) + " · " + node.source : "原始方案"));
     const actions = element("div", undefined, "row-actions");
     actions.append(button("定位", "link-button", () => { $("historyDialog").close(); focusNode(node.id); }));
+    actions.append(button("复制版本链接", "link-button", () => copyNodeLink(state.projectId, node.id)));
     const isFinal = state.finalId === node.id;
+    actions.append(button("建模交接", "link-button", () => {
+      $("historyDialog").close();
+      focusNode(node.id);
+      openHandoff(node.id);
+    }));
     actions.append(button(isFinal ? "撤销定稿" : "设为定稿", "link-button quiet", async () => {
       try { await post("/api/final", { nodeId: isFinal ? null : node.id }); await refresh(); }
       catch (error) { showError(error); }
@@ -734,9 +759,29 @@ function acknowledge(payload) {
   saveDraft(owner);
 }
 
-function clearCompareLink() {
-  if (new URLSearchParams(location.hash.slice(1)).has("compare"))
+function clearCanvasLink() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (params.has("compare") || params.has("node") || params.has("project"))
     history.replaceState(null, "", location.pathname + location.search);
+  requestedCompare = null;
+}
+
+window.canvasNodeLink = (projectId, nodeId, markId) => {
+  const url = new URL(location.href);
+  const params = new URLSearchParams({ project: projectId, node: nodeId });
+  if (markId) params.set("mark", markId);
+  url.hash = params.toString();
+  return url.href;
+};
+
+async function copyNodeLink(projectId, nodeId) {
+  const url = window.canvasNodeLink(projectId, nodeId);
+  try {
+    await navigator.clipboard.writeText(url);
+    notify("已复制版本链接。");
+  } catch {
+    window.prompt("请复制这个版本的链接", url);
+  }
 }
 
 function compareTurn(turn) {
@@ -760,10 +805,33 @@ function openRequestedComparison() {
   compareTurn(turn);
 }
 
-window.addEventListener("hashchange", () => {
-  requestedCompare = new URLSearchParams(location.hash.slice(1)).get("compare");
-  openRequestedComparison();
-});
+async function openCanvasLocation() {
+  const hash = location.hash;
+  const params = new URLSearchParams(hash.slice(1));
+  requestedCompare = params.get("compare");
+  if (!params.has("node") && !params.has("project") && !params.has("mark")) {
+    if (pendingProjectChange) await pendingProjectChange;
+    if (location.hash === hash) await refresh();
+    return;
+  }
+  requestedCompare = null;
+  const projectId = params.get("project"), nodeId = params.get("node"), markId = params.get("mark");
+  if (!projectId || !nodeId) {
+    notify("版本链接不完整，需要同时指定项目和版本。");
+  } else {
+    await changeProject("/api/projects/switch", { projectId }, () => {
+      if (location.hash !== hash) return;
+      if (!nodeFor(nodeId)) return notify("在这个项目中找不到链接指向的版本。");
+      if (!markId) {
+        for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+      }
+      focusNode(nodeId, { keepLink: true });
+      if (markId) return window.openHandoffMark?.(nodeId, markId);
+    });
+  }
+  if (!online) await refresh();
+}
+window.addEventListener("hashchange", openCanvasLocation);
 
 function makeAgentAvatar() {
   const badge = element("span", undefined, "agent-badge-dot");
@@ -1123,6 +1191,39 @@ $("pickRef").addEventListener("click", () => {
 $("create").addEventListener("click", () => createTurn("auto"));
 $("generate").addEventListener("click", () => createTurn("image"));
 $("history").addEventListener("click", () => { renderHistory(); openDialog($("historyDialog")); });
+function openHandoff(nodeId, markId) {
+  const projectId = state.projectId;
+  const node = nodeFor(nodeId);
+  if (!node) return;
+  const link = id => window.canvasNodeLink(projectId, nodeId, id);
+  function current() {
+    if (state.projectId !== projectId || !nodeFor(nodeId)) throw new Error("工程已切换，请在原工程重新打开交接。");
+    return nodeFor(nodeId);
+  }
+  async function persist(path, fields) {
+    current();
+    const result = await post(path, { projectId, nodeId, ...fields });
+    if (state.projectId === projectId) {
+      const saved = nodeFor(nodeId);
+      if (saved && result.handoffMarks) saved.handoffMarks = result.handoffMarks;
+      if (saved && result.handoffViews) saved.handoffViews = result.handoffViews;
+      // An earlier poll may contain the pre-save state.
+      renderedCounter = ++readCounter;
+      signature = "";
+    }
+    return result;
+  }
+  window.CanvasHandoff.open({projectId, node, nodes:state.nodes, markId, link,
+    save: (mark, previousMark) => persist("/api/handoff/mark", {mark, previousMark}),
+    remove: (id, previousMark) => persist("/api/handoff/mark", {remove:true, id, previousMark}),
+    reviewViews: () => window.HandoffReview.open({node:current(), nodes:state.nodes,
+      save:(view, frame, previousFrame) => persist("/api/handoff/view", {view, frame, previousFrame})}),
+    exportPackage: () => window.exportCanvasHandoff({project:state.project, projectId, node:current(),
+      nodes:state.nodes, finalId:state.finalId, link})
+  });
+}
+window.openHandoffMark = openHandoff;
+$("handoff").addEventListener("click", () => openHandoff(draft.baseId));
 let referenceEdit = null;
 $("editReferencePrompt").addEventListener("click", () => {
   referenceEdit = { projectId: state.projectId, previousReferencePrompt: state.referencePrompt || "" };
@@ -1195,6 +1296,6 @@ window.addEventListener("resize", updatePanelInset);
 setAgentOpen(agentOpen);
 render();
 if (location.protocol === "file:") connection(false);
-refresh();
+openCanvasLocation();
 setInterval(() => { if (!document.hidden) refresh(); }, 1500);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });

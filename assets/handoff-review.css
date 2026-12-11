@@ -1,0 +1,14 @@
+.ho-review.glass-dialog {width:min(1040px,96vw)}
+.ho-review-grid {display:grid;grid-template-columns:minmax(0,1.65fr) minmax(220px,1fr);gap:22px}
+.ho-review-fields,.ho-review-actions {display:flex;gap:10px;align-items:end;flex-wrap:wrap;margin:8px 0}
+.ho-review-fields label {display:grid;gap:4px;font-size:12px;color:var(--muted)}
+.ho-review-fields select {padding:7px;max-width:180px;color:var(--ink);background:#22252b;border:1px solid #515459;border-radius:6px}
+.ho-review-stage {width:fit-content;max-width:100%;position:relative;margin:12px auto;touch-action:none;user-select:none;cursor:crosshair;line-height:0}
+.ho-review-stage img {width:auto;height:auto;max-width:100%;max-height:51vh;display:block}
+.ho-box {position:absolute;background:#39bec22b;border:2px solid #167c80;outline:1px solid white;pointer-events:none}
+.ho-box[hidden] {display:none}
+.ho-results p {border-bottom:1px solid #ffffff24;padding:6px 0}
+.ho-results > p > svg {display:block;height:104px;width:104px;background:white;border-radius:4px;margin-top:6px}
+.ho-review-msg {min-height:1.4em}
+#historyDialog .row-actions {flex-wrap:wrap;justify-content:flex-end;max-width:60%;gap:6px 12px}
+@media(max-width:700px){.ho-review-grid{grid-template-columns:1fr}.ho-review-stage img{max-height:42vh}}

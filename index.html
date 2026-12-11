@@ -7,8 +7,13 @@
   <title>Juu Studio Canvas</title>
   <link rel="stylesheet" href="studio.css">
   <link rel="stylesheet" href="board.css">
+  <link rel="stylesheet" href="assets/handoff.css">
+  <link rel="stylesheet" href="assets/handoff-review.css">
   <script defer src="ambient.js"></script>
   <script defer src="board.js"></script>
+  <script defer src="assets/handoff-review.js"></script>
+  <script defer src="assets/handoff.js"></script>
+  <script defer src="assets/handoff-export.js"></script>
   <script defer src="studio.js"></script>
 </head>
 <body data-agent-open="true">
@@ -133,6 +138,9 @@
         <svg><use href="#i-image"/></svg><span class="sr-only">上传图片</span>
       </button>
       <input id="uploadImageInput" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <button id="handoff" class="tool" type="button" title="当前版本的建模交接" aria-label="建模交接" disabled>
+        <svg><use href="#i-branch"/></svg><span class="sr-only">建模交接</span>
+      </button>
       <button id="history" class="tool" type="button" title="版本记录">
         <svg><use href="#i-history"/></svg><span class="sr-only">版本记录</span>
       </button>
