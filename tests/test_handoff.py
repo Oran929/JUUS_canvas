@@ -15,7 +15,7 @@ class HandoffTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.workspace = server.Workspace(self.root, None)
         self.canvas = self.workspace.active()
-        self.addCleanup(self.canvas.lock_file.close)
+        self.addCleanup(self.workspace.lock_file.close)
         self.nodes = [{"id": "A", "label": "A"}, {"id": "B", "label": "B", "parentId": "A"}]
         self.canvas.save(dict(self.canvas.state, nodes=self.nodes))
         availability = patch.object(server, "provider_status", return_value={"available": True})

@@ -120,15 +120,13 @@
       item.span = Math.max(CARD.width, childrenWidth);
       return item.span;
     }
-    let height = 0;
     const ordered = [];
     function place(item, left, y) {
       ordered.push(item);
-      item.x = left + (item.span - CARD.width) / 2;
-      item.y = y;
+      item.x = item.node?.boardPosition?.x ?? left + (item.span - CARD.width) / 2;
+      item.y = item.node?.boardPosition?.y ?? y;
       item.height = item.node ? CARD.height : CARD.taskHeight;
       if (item.node?.generationPrompt) item.height += CARD.promptGap + CARD.promptHeight;
-      height = Math.max(height, y + item.height);
       let next = left;
       for (const child of item.children) {
         place(child, next, y + item.height + CARD.gapY);
@@ -141,7 +139,14 @@
       place(root, cursor, 0);
       cursor += root.span + CARD.gapX;
     }
-    return { items, ordered, width: Math.max(CARD.width, cursor - CARD.gapX), height };
+    return { items, ordered };
+  }
+
+  function boundsFor(items) {
+    if (!items.length) return { left: 0, top: 0, width: CARD.width, height: CARD.height };
+    const left = Math.min(...items.map(item => item.x)), top = Math.min(...items.map(item => item.y));
+    const right = Math.max(...items.map(item => item.x + CARD.width)), bottom = Math.max(...items.map(item => item.y + item.height));
+    return { left, top, width: right - left, height: bottom - top };
   }
 
   class StudioBoard {
@@ -168,7 +173,7 @@
       container.tabIndex = 0;
       if (!container.hasAttribute('aria-label')) container.setAttribute('aria-label', '方案与版本画布');
       this.world = element('div', 'sb-world');
-      this.lines = svg('svg', { class: 'sb-connections', 'aria-hidden': true });
+      this.lines = svg('svg', { class: 'sb-connections', width: 1, height: 1, 'aria-hidden': true });
       this.world.append(this.lines);
       container.append(this.world);
       this.installInput();
@@ -204,7 +209,7 @@
       const nextUI = { ...this.ui, ...ui };
       const signature = JSON.stringify([
         state.projectId,
-        state.nodes.map(n => [n.id, n.label, n.url, n.source, n.variantTitle, n.parentId, referencesFor(n), n.sketch, n.taskId, n.instruction, n.generationPrompt, n.generationPromptSource]),
+        state.nodes.map(n => [n.id, n.label, n.url, n.source, n.variantTitle, n.parentId, n.boardPosition, referencesFor(n), n.sketch, n.taskId, n.instruction, n.generationPrompt, n.generationPromptSource]),
         state.tasks.map(t => [t.id, t.baseId, referencesFor(t), t.sketch, t.instruction, t.agent, t.status, t.resultId]),
         (state.turns || []).map(t => [t.id, t.baseId, t.agent, t.mode, t.status, t.resultId, t.resultIds, t.variants, t.status === 'running' ? t.text : null]),
         state.finalId, nextUI.baseId, nextUI.references, nextUI.sketch, nextUI.taskId, nextUI.mode
@@ -221,6 +226,9 @@
 
     render() {
       this.plan = layout(this.state);
+      // A new result may arrive while another image is still under the pointer.
+      const dragged = this.gesture?.type === 'move' && this.plan.items.get(this.gesture.nodeId);
+      if (dragged) Object.assign(dragged, this.gesture.position);
       this.frames.clear();
       for (const card of this.cards.values()) card.remove();
       this.cards.clear();
@@ -231,11 +239,6 @@
         this.prompts.delete(id);
       }
       this.promptProject = this.state.projectId;
-      this.lines.replaceChildren();
-      this.world.style.width = this.plan.width + 'px';
-      this.world.style.height = this.plan.height + 'px';
-      this.lines.setAttribute('width', this.plan.width);
-      this.lines.setAttribute('height', this.plan.height);
       const selectedTask = this.state.tasks.find(task => task.id === this.ui.taskId);
       const selectedNode = this.state.nodes.find(node => node.id === this.ui.baseId);
       const draftRefs = referencesFor(this.ui);
@@ -243,27 +246,49 @@
       const historical = selectedTask || (!composing && selectedNode);
       const selectedRefs = historical ? referencesFor(historical) : draftRefs;
       for (const item of this.plan.ordered) {
-        const parent = this.plan.items.get(item.parent);
-        if (parent) this.versionLine(parent, item);
         const card = item.node ? this.makeNode(item.node, item.title) : this.makeTask(item.task);
         this.cards.set(item.id, card);
-        card.style.left = item.x + 'px';
-        card.style.top = item.y + 'px';
         const prompt = item.node?.generationPrompt ? this.renderPrompt(item) : null;
         this.world.insertBefore(card, prompt);
+        this.positionCard(item);
       }
       const referenceTarget = selectedTask ?
         (selectedTask.resultId || 'pending:' + selectedTask.id) : this.ui.baseId;
       selectedRefs.forEach((ref, i) => this.markOverlay(ref, false, (historical ? '来源 ' : '#') + (i + 1)));
       const sketch = historical ? historical.sketch : this.ui.sketch;
       if (sketch) this.showSketch(sketch);
+      this.referenceEdges = [];
       const to = this.plan.items.get(referenceTarget);
       for (const source of new Set(selectedRefs.map(ref => ref.nodeId))) {
         const from = this.plan.items.get(source);
-        if (from && to && from !== to) this.referenceLine(from, to);
+        if (from && to && from !== to) this.referenceEdges.push([from, to]);
       }
+      this.drawConnections();
       if (this.comparison) this.focusComparison(this.comparison, false);
       else if (this.autoFit) this.fit();
+    }
+
+    positionCard(item) {
+      const card = this.cards.get(item.id);
+      card.style.left = item.x + 'px';
+      card.style.top = item.y + 'px';
+      const moving = this.gesture?.type === 'move' && this.gesture.nodeId === item.id;
+      card.classList.toggle('is-moving', moving);
+      const prompt = this.prompts.get(item.id);
+      if (prompt) {
+        prompt.classList.toggle('is-moving', moving);
+        prompt.style.left = card.style.left;
+        prompt.style.top = (item.y + CARD.height + CARD.promptGap) + 'px';
+      }
+    }
+
+    drawConnections() {
+      this.lines.replaceChildren();
+      for (const child of this.plan.ordered) {
+        const parent = this.plan.items.get(child.parent);
+        if (parent) this.versionLine(parent, child);
+      }
+      for (const [from, to] of this.referenceEdges) this.referenceLine(from, to);
     }
 
     versionLine(parent, child) {
@@ -425,8 +450,6 @@
       // textarea.value normalizes CRLF. Compare the original value to preserve the selection on refresh.
       if (field.defaultValue !== node.generationPrompt) field.defaultValue = node.generationPrompt;
       panel.querySelector('strong').textContent = label;
-      panel.style.left = item.x + 'px';
-      panel.style.top = (item.y + CARD.height + CARD.promptGap) + 'px';
       panel.style.height = CARD.promptHeight + 'px';
       return panel;
     }
@@ -506,7 +529,7 @@
 
     changeZoom(value, point) {
       const previous = this.scale;
-      this.scale = clamp(value, .12, 2.5);
+      this.scale = clamp(value, Math.min(.12, previous), 2.5);
       this.tx = point.x - (point.x - this.tx) * (this.scale / previous);
       this.ty = point.y - (point.y - this.ty) * (this.scale / previous);
       this.transform();
@@ -537,9 +560,10 @@
       if (!this.plan || !area.width || !area.height) return;
       const padX = area.width < 550 ? 22 : 52;
       const padY = area.height < 400 ? 28 : 54;
-      this.scale = clamp(Math.min((area.width - padX * 2) / this.plan.width, (area.height - padY * 2) / Math.max(CARD.height, this.plan.height)), .12, 1.08);
-      this.tx = area.left + (area.width - this.plan.width * this.scale) / 2;
-      this.ty = area.top + (area.height - this.plan.height * this.scale) / 2;
+      const bounds = boundsFor(this.plan.ordered);
+      this.scale = Math.min(1.08, (area.width - padX * 2) / bounds.width, (area.height - padY * 2) / Math.max(CARD.height, bounds.height));
+      this.tx = area.left + area.width / 2 - (bounds.left + bounds.width / 2) * this.scale;
+      this.ty = area.top + area.height / 2 - (bounds.top + bounds.height / 2) * this.scale;
       this.transform();
     }
 
@@ -562,13 +586,12 @@
       if (!this.plan) return;
       const items = ids.map(id => this.plan.items.get(id) || this.plan.items.get('pending:' + id)).filter(Boolean);
       if (!items.length) return;
-      const left = Math.min(...items.map(item => item.x)), top = Math.min(...items.map(item => item.y));
-      const right = Math.max(...items.map(item => item.x + CARD.width)), bottom = Math.max(...items.map(item => item.y + item.height));
+      const bounds = boundsFor(items);
       this.autoFit = false;
       const area = this.usableBounds();
-      this.scale = Math.max(.08, Math.min(Math.max(.90, this.scale), (area.width - 44) / (right - left), (area.height - 52) / (bottom - top)));
-      this.tx = area.left + area.width / 2 - (left + right) / 2 * this.scale;
-      this.ty = area.top + area.height / 2 - (top + bottom) / 2 * this.scale;
+      this.scale = Math.min(Math.max(.90, this.scale), (area.width - 44) / bounds.width, (area.height - 52) / bounds.height);
+      this.tx = area.left + area.width / 2 - (bounds.left + bounds.width / 2) * this.scale;
+      this.ty = area.top + area.height / 2 - (bounds.top + bounds.height / 2) * this.scale;
       this.transform();
       if (!highlight) return;
       for (const item of items) {
@@ -645,10 +668,18 @@
       this.markOverlay(r, true);
     }
 
-    resetGesture() {
+    resetGesture(cancelMove = true) {
+      const movedId = this.gesture?.type === 'move' && this.gesture.nodeId;
       this.gesture = null;
       delete this.container.dataset.drag;
       this.discardDraft();
+      if (movedId) {
+        if (cancelMove) this.render();
+        else {
+          this.cards.get(movedId)?.classList.remove('is-moving');
+          this.prompts.get(movedId)?.classList.remove('is-moving');
+        }
+      }
     }
 
     pointerStart(e) {
@@ -680,7 +711,31 @@
         const g = this.gesture = { type: 'sketch', bounds: frame.getBoundingClientRect(), id: this.ui.baseId, points: [] };
         this.sampleStroke(g, e);
         this.previewStroke(g);
-      } else if (this.ui.mode === 'select') this.gesture = { type: 'select', start, card };
+      } else if (this.ui.mode === 'select') {
+        const { nodeId, taskId } = card.dataset;
+        this.gesture = { type: 'select', start, nodeId, taskId };
+        if (nodeId) {
+          const item = this.plan.items.get(nodeId);
+          const point = this.localPoint(e.clientX, e.clientY);
+          this.gesture.offset = { x: (point.x - this.tx) / this.scale - item.x, y: (point.y - this.ty) / this.scale - item.y };
+        }
+      }
+    }
+
+    moveCard(g, e) {
+      const item = this.plan.items.get(g.nodeId);
+      if (!item || (g.type === 'select' && Math.hypot(e.clientX - g.start.x, e.clientY - g.start.y) < 6)) return;
+      this.autoFit = false;
+      this.comparison = null;
+      this.container.dataset.drag = g.type = 'move';
+      const point = this.localPoint(e.clientX, e.clientY);
+      g.position = {
+        x: Math.round((point.x - this.tx) / this.scale - g.offset.x),
+        y: Math.round((point.y - this.ty) / this.scale - g.offset.y)
+      };
+      Object.assign(item, g.position);
+      this.positionCard(item);
+      this.drawConnections();
     }
 
     region(g, x, y) {
@@ -709,7 +764,8 @@
         this.tx = g.tx + e.clientX - g.start.x;
         this.ty = g.ty + e.clientY - g.start.y;
         this.transform();
-      } else if (g.type === 'mark') this.markOverlay(this.region(g, e.clientX, e.clientY), true);
+      } else if (g.type === 'select' || g.type === 'move') this.moveCard(g, e);
+      else if (g.type === 'mark') this.markOverlay(this.region(g, e.clientX, e.clientY), true);
       else if (g.type === 'sketch') {
         const events = e.getCoalescedEvents?.() || [];
         for (const sample of events) this.sampleStroke(g, sample);
@@ -721,7 +777,8 @@
     pointerEnd(e, cancelled) {
       if (!this.pointerMap.delete(e.pointerId)) return;
       const g = this.gesture;
-      this.resetGesture();
+      if (!cancelled && (g?.type === 'select' || g?.type === 'move')) this.moveCard(g, e);
+      this.resetGesture(cancelled);
       if (!g || cancelled) return;
       if (g.type === 'mark') {
         const ref = this.region(g, e.clientX, e.clientY);
@@ -730,9 +787,11 @@
       } else if (g.type === 'sketch') {
         this.sampleStroke(g, e, true);
         this.callbacks.onStroke?.(g.id, g.points);
+      } else if (g.type === 'move') {
+        this.callbacks.onMove?.(g.nodeId, g.position);
       } else if (g.type === 'select' && Math.hypot(e.clientX - g.start.x, e.clientY - g.start.y) < 6) {
-        if (g.card.dataset.nodeId) this.callbacks.onBase?.(g.card.dataset.nodeId);
-        else if (g.card.dataset.taskId) this.callbacks.onTask?.(g.card.dataset.taskId);
+        if (g.nodeId) this.callbacks.onBase?.(g.nodeId);
+        else if (g.taskId) this.callbacks.onTask?.(g.taskId);
       }
     }
   }

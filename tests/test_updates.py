@@ -93,7 +93,7 @@ class UpdateTests(unittest.TestCase):
             listener.timeout = 2
             listener.workspace = server.Workspace(self.support / "project", None)
             listener.identity = {"app": "Juu Studio Canvas", "instance": "loopback-test"}
-            self.addCleanup(listener.workspace.active().lock_file.close)
+            self.addCleanup(listener.workspace.lock_file.close)
             host, port = listener.server_address
             self.assertEqual((listener.server_name, listener.server_port), (host, port))
             client = HTTPConnection(host, port, timeout=2)

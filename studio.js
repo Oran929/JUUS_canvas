@@ -90,6 +90,7 @@ let requestedCompare = null, pendingProjectChange = null;
 let signature = "", readCounter = 0, renderedCounter = 0, toastTimer;
 let editPlacement = null, editReference = null, placementAspect = 1, editDrag = null, composeEpoch = 0;
 const imageCache = new Map();
+const pendingNodeMoves = new Map();
 const nodeFor = (id) => state.nodes.find(item => item.id === id);
 const taskFor = (id) => state.tasks.find(item => item.id === id);
 const directionTitles = new Map();
@@ -102,7 +103,7 @@ const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 const abyss = window.AmbientAbyss && $("ambientCanvas") ? new window.AmbientAbyss($("ambientCanvas")) : null;
 
 function saveDraft(owner = draft) {
-  if (!owner.projectId) return false;
+  if (!owner.projectId || projectDrafts.get(owner.projectId) !== owner) return false;
   try { localStorage.setItem(draftPrefix + owner.projectId, JSON.stringify(owner)); return true; }
   catch { return false; }
 }
@@ -276,6 +277,33 @@ const board = new window.StudioBoard($("stage"), {
     selectBase(id); mode = "select"; activeTask = null; clearCanvasLink();
     saveDraft(); render();
   },
+  onMove(nodeId, position) {
+    const projectId = state.projectId;
+    const key = projectId + "/" + nodeId;
+    const previous = pendingNodeMoves.get(key);
+    const move = { position };
+    pendingNodeMoves.set(key, move);
+    // Preserve drop order even when two moves on one card reach a busy server.
+    move.done = (async () => {
+      try {
+        if (previous) await previous.done;
+        const saved = await post("/api/nodes/position", { projectId, nodeId, position });
+        if (state.projectId === projectId && nodeFor(nodeId)) {
+          nodeFor(nodeId).boardPosition = saved.position;
+          signature = "";
+          renderedCounter = ++readCounter; // Ignore snapshots taken before this save.
+        }
+      } catch (error) {
+        if (state.projectId === projectId && pendingNodeMoves.get(key) === move) notify("图卡位置未保存：" + error.message);
+      } finally {
+        if (pendingNodeMoves.get(key) === move) {
+          pendingNodeMoves.delete(key);
+          if (state.projectId === projectId) renderBoard();
+        }
+      }
+    })();
+    renderBoard();
+  },
   onAgent(id) {
     if (nodeFor(id)) {
       selectBase(id); mode = "select"; activeTask = null; clearCanvasLink();
@@ -323,7 +351,11 @@ function setMode(next) {
   mode = next; renderBoard();
 }
 function renderBoard() {
-  board.setData(state, { baseId: draft.baseId, references: draft.references, sketch: draft.sketch, mode, taskId: activeTask });
+  const nodes = pendingNodeMoves.size ? state.nodes.map(node => {
+    const move = pendingNodeMoves.get(state.projectId + "/" + node.id);
+    return move ? { ...node, boardPosition: move.position } : node;
+  }) : state.nodes;
+  board.setData({ ...state, nodes }, { baseId: draft.baseId, references: draft.references, sketch: draft.sketch, mode, taskId: activeTask });
   document.querySelectorAll(".tool[data-mode]").forEach(el => {
     const active = el.dataset.mode === mode;
     el.classList.toggle("active", active); el.setAttribute("aria-pressed", active);
@@ -337,7 +369,7 @@ function renderBoard() {
   $("pickRef").setAttribute("aria-pressed", String(mode === "mark"));
   $("pickRef").querySelector("span").textContent = mode === "mark" ? "完成圈选" : (draft.references.length ? "继续圈选" : "圈选参考");
   $("stageHint").textContent = {
-    select: "点击图卡切换底稿 · " + shortcutModifier + "K 呼出或收起 Agent 弹窗",
+    select: "点击选底稿 · 拖动图卡调整位置 · " + shortcutModifier + "K 呼出或收起 Agent 弹窗",
     mark: "在同一张或不同图片上连续拖出参考范围 · Esc 完成",
     sketch: "在底稿上拖动绘制 · Esc 完成",
     pan: "拖动画布自由浏览 · 滚轮缩放"
@@ -436,7 +468,14 @@ function renderProjectList() {
       if (item.active) { setProjectMenuOpen(false); return; }
       switchProject(item.id);
     });
-    list.append(row);
+    const remove = button("删除", "project-delete", () => deleteProject(item));
+    remove.setAttribute("role", "menuitem");
+    remove.setAttribute("aria-label", "删除项目「" + item.name + "」");
+    remove.disabled = !online;
+    const group = element("div", undefined, "project-row");
+    group.setAttribute("role", "none");
+    group.append(row, remove);
+    list.append(group);
   }
 }
 
@@ -475,18 +514,22 @@ async function finishProjectRename(commit) {
   input.hidden = true;
   titleEl.hidden = false;
   if (!commit || !nextName || nextName === state.project) return;
+  const projectId = state.projectId;
   const previous = state.project;
   state.project = nextName;
   titleEl.textContent = nextName;
   document.title = nextName + " · Juu Canvas";
   try {
-    const res = await post("/api/project/rename", { name: nextName, projectId: state.projectId });
+    const res = await post("/api/project/rename", { name: nextName, projectId });
+    if (state.projectId !== projectId) return;
     state.project = res.project;
-    if (res.projects) state.projects = res.projects;
+    const listed = state.projects.find(item => item.id === projectId);
+    if (listed) listed.name = res.project;
     signature = "";
     render();
     notify("已重命名为「" + res.project + "」");
   } catch (error) {
+    if (state.projectId !== projectId) return;
     state.project = previous;
     titleEl.textContent = previous;
     document.title = previous + " · Juu Canvas";
@@ -498,7 +541,15 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
   const previous = state;
   const projectId = next.projectId || "default";
   const switched = projectId !== previous.projectId;
+  if (switched && renamingProject) finishProjectRename(false);
   state = { ...next, projectId, turns: next.turns || [], providers: next.providers || {}, projects: next.projects || [] };
+  if (state.projects.length) {
+    for (const item of previous.projects) {
+      if (state.projects.some(project => project.id === item.id)) continue;
+      projectDrafts.delete(item.id);
+      try { localStorage.removeItem(draftPrefix + item.id); } catch {}
+    }
+  }
   activateDraft(state);
   const referencePrompt = state.referencePrompt || "";
   const refCard = $("referencePromptCard");
@@ -542,7 +593,7 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
   return { previous, switched };
 }
 
-function changeProject(path, payload, onOpen) {
+function changeProject(path, payload, onOpen, { resetView = true } = {}) {
   // Switching changes the server's active project. Order writes and discard older poll results.
   renderedCounter = ++readCounter;
   const previous = pendingProjectChange || Promise.resolve();
@@ -550,7 +601,7 @@ function changeProject(path, payload, onOpen) {
     try {
       const next = await post(path, payload);
       if (pendingProjectChange !== change) return;
-      applyProjectSnapshot(next, { resetView: true });
+      applyProjectSnapshot(next, { resetView });
       connection(true);
       await onOpen(next);
     } catch (error) {
@@ -569,6 +620,17 @@ function switchProject(projectId) {
     clearCanvasLink();
     notify("已切换到项目「" + (next.project || "未命名项目") + "」");
   });
+}
+
+function deleteProject(item) {
+  if (!window.confirm("从画布删除项目「" + item.name + "」？\n项目会从列表中移除，项目文件仍保留在本机。")) return;
+  const previousId = state.projectId;
+  setProjectMenuOpen(false);
+  $("projectMenuBtn").focus();
+  return changeProject("/api/projects/delete", { projectId: item.id }, next => {
+    if (previousId !== next.projectId) clearCanvasLink();
+    notify("已删除项目「" + item.name + "」");
+  }, { resetView: false });
 }
 
 async function createNewProject(name) {
@@ -695,7 +757,7 @@ function renderHistory() {
       openHandoff(node.id);
     }));
     actions.append(button(isFinal ? "撤销定稿" : "设为定稿", "link-button quiet", async () => {
-      try { await post("/api/final", { nodeId: isFinal ? null : node.id }); await refresh(); }
+      try { await post("/api/final", { projectId: state.projectId, nodeId: isFinal ? null : node.id }); await refresh(); }
       catch (error) { showError(error); }
     }));
     if (isFinal) meta.append(element("span", "定稿", "status-label"));

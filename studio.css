@@ -360,8 +360,28 @@ h1, h2, h3, p {
   scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
 }
 
+.project-row {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+}
+
+.project-delete {
+  border-radius: 8px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.project-delete:hover,
+.project-delete:focus-visible {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
 .project-item {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 9px;

@@ -501,7 +501,17 @@
 }
 
 .studio-board[data-mode="select"] .sb-node {
-  cursor: pointer;
+  cursor: grab;
+}
+
+.studio-board[data-drag="move"],
+.studio-board[data-drag="move"] .sb-node {
+  cursor: grabbing;
+}
+
+.sb-node.is-moving,
+.sb-prompt.is-moving {
+  z-index: 1;
 }
 
 .studio-board[data-mode="mark"] .sb-frame {

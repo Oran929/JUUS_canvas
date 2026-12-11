@@ -20,6 +20,7 @@ import threading
 import uuid
 import webbrowser
 import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -343,25 +344,29 @@ def failure_message(exc):
     return str(exc)[:600] if isinstance(exc, (ValueError, RuntimeError)) else "处理失败，请检查本地服务或重试。"
 
 
+def acquire_canvas_lock(directory):
+    lock_file = (directory / ".lock").open("a")
+    try:
+        if os.name == "nt":
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        lock_file.close()
+        if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise
+        raise RuntimeError("该画布已在另一个服务中打开。") from None
+    return lock_file
+
+
 class Canvas:
     def __init__(self, data_dir, originals_dir=None, project_id="default", initial_name="小狐狸摆件", use_lock=True):
         self.project_id = project_id
         self.directory = data_dir.resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.lock_file = None
-        if use_lock:
-            self.lock_file = (self.directory / ".lock").open("a")
-            try:
-                if os.name == "nt":
-                    self.lock_file.seek(0)
-                    msvcrt.locking(self.lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                self.lock_file.close()
-                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                    raise
-                raise RuntimeError("该画布已在另一个服务中打开。") from None
+        self.lock_file = acquire_canvas_lock(self.directory) if use_lock else None
+        self.removed = False
         self.originals = {}
         if originals_dir is not None:
             self.originals = {key: originals_dir / filename for key, filename in ORIGINALS.items()}
@@ -393,17 +398,38 @@ class Canvas:
                         variant.update(status="error", error="画布服务已重启，此方向未完成。")
             self.save(self.state)
 
+    @contextmanager
+    def access(self):
+        with self.lock:
+            if self.removed:
+                raise RequestError(404, "该项目已从画布删除。")
+            yield
+
     def rename(self, name):
         clean = clean_text(name, 60, "项目名称")
-        with self.lock:
+        with self.access():
             self.save(dict(self.state, project=clean))
             return clean
+
+    def set_node_position(self, form):
+        if form.get("projectId") != self.project_id:
+            raise RequestError(400, "请指定图卡所在的项目。")
+        raw = form.get("position")
+        position = {k: raw.get(k) for k in ("x", "y")} if isinstance(raw, dict) else {}
+        if not position or any(type(n) not in (int, float) or not abs(n) <= 2**53 - 1 for n in position.values()):
+            raise RequestError(400, "图卡坐标无效。")
+        with self.access():
+            node = self.node(form.get("nodeId"))
+            if node.get("boardPosition") != position:
+                nodes = [dict(n, boardPosition=position) if n is node else n for n in self.state["nodes"]]
+                self.save(dict(self.state, nodes=nodes))
+            return {"projectId": self.project_id, "nodeId": node["id"], "position": position}
 
     def set_reference_prompt(self, form):
         value = form.get("referencePrompt")
         if not isinstance(value, str) or len(value) > REFERENCE_PROMPT_LIMIT:
             raise RequestError(400, f"形象参考提示词须为不超过 {REFERENCE_PROMPT_LIMIT} 字的文本。")
-        with self.lock:
+        with self.access():
             current = self.state.get("referencePrompt", "")
             if value != current:
                 if "previousReferencePrompt" in form and current != form["previousReferencePrompt"]:
@@ -426,7 +452,7 @@ class Canvas:
         else:
             mark = checked_handoff_mark(form.get("mark"))
             key = mark["id"]
-        with self.lock:
+        with self.access():
             node = self.handoff_node(form)
             node_id = node["id"]
             if mark and "sourceNodeId" in mark:
@@ -451,7 +477,7 @@ class Canvas:
         if view not in HANDOFF_VIEWS or "frame" not in form:
             raise RequestError(400, "请指定五视图的方向和外轮廓框。")
         raw = form["frame"]
-        with self.lock:
+        with self.access():
             node = self.handoff_node(form)
             frame = None
             if raw is not None:
@@ -491,7 +517,7 @@ class Canvas:
         ext = image_extension(data)
         if not ext or IMAGE_TYPES[ext] != content_type:
             raise RequestError(422, "请选择完整的 PNG、JPEG 或 WebP 图片。")
-        with self.lock:
+        with self.access():
             next_state = copy.deepcopy(self.state)
             node_id = "n-" + uuid.uuid4().hex
             label = self.next_root_label(next_state["nodes"])
@@ -524,7 +550,7 @@ class Canvas:
         raise RequestError(404, "找不到这项改图任务。")
 
     def image_path(self, key):
-        with self.lock:
+        with self.access():
             node = self.node(key)
             if key in self.originals:
                 return self.originals[key]
@@ -587,7 +613,7 @@ class Canvas:
         return lines, images
 
     def create(self, form):
-        with self.lock:
+        with self.access():
             base, regions, sketch = self.selection(form)
             instruction = clean_text(form.get("instruction"), 12000, "修改要求")
             agent = clean_text(form.get("agent"), 80, "Agent 名称")
@@ -667,7 +693,7 @@ class Canvas:
         return updated
 
     def refresh(self):
-        with self.lock:
+        with self.access():
             # A manual task's text may arrive after its image. Fill it once and leave
             # the frozen version, its parent, and already recorded wording untouched.
             missing_prompts = {n.get("taskId"): n["id"] for n in self.state["nodes"]
@@ -708,12 +734,12 @@ class Canvas:
         ext = image_extension(data)
         if not ext or IMAGE_TYPES[ext] != content_type:
             raise RequestError(422, "请选择完整的 PNG、JPEG 或 WebP 图片。")
-        with self.lock:
+        with self.access():
             self.refresh()
             return self.attach(key, data, ext)
 
     def cancel(self, key):
-        with self.lock:
+        with self.access():
             self.refresh()
             task = self.task(key)
             if task["status"] == "completed":
@@ -728,7 +754,7 @@ class Canvas:
         if "nodeId" not in form:
             raise RequestError(400, "请指定定稿节点。")
         key = form["nodeId"]
-        with self.lock:
+        with self.access():
             if key is not None:
                 self.node(key)
             self.save(dict(self.state, finalId=key))
@@ -736,7 +762,7 @@ class Canvas:
 
     def snapshot(self):
         availability = {name: provider_status(name) for name in PROVIDERS}
-        with self.lock:
+        with self.access():
             state = self.refresh().copy()
             state.setdefault("referencePrompt", "")
             state["nodes"] = [dict(n, url=f"/images/{self.project_id}/{n['id']}",
@@ -759,7 +785,7 @@ class Canvas:
         if mode not in ("auto", "image"):
             raise RequestError(400, "不支持这个发送方式。")
         message = clean_text(form.get("text"), 12000, "对话内容")
-        with self.lock:
+        with self.access():
             base, regions, sketch = self.selection(form, allow_empty=True)
             fields = dict(id=turn_id, agent=agent, baseId=base["id"] if base else None,
                           text=message, mode=mode, sketch=sketch)
@@ -966,32 +992,31 @@ class Workspace:
         self.projects_dir.mkdir(exist_ok=True)
         self.lock = threading.RLock()
         self.canvases = {}
-        # Root project holds the single-instance flock for the whole workspace.
-        self.canvases["default"] = Canvas(self.directory, self.originals_dir, project_id="default",
-                                          initial_name="小狐狸摆件" if self.originals_dir else "我的画布")
+        self.lock_file = acquire_canvas_lock(self.directory)
         self.meta_file = self.directory / "workspace.json"
         if self.meta_file.exists():
             self.meta = json.loads(self.meta_file.read_text(encoding="utf-8"))
         else:
             self.meta = {"activeProjectId": "default", "projects": [{"id": "default", "createdAt": now()}]}
-            self._save_meta()
-        # Ensure any existing subfolders in projects/ are registered and valid
-        known = {item["id"] for item in self.meta.get("projects", [])}
-        if "default" not in known:
-            self.meta.setdefault("projects", []).insert(0, {"id": "default", "createdAt": now()})
-            known.add("default")
+        # The saved list is authoritative, including for the legacy root project.
         valid_projects = []
         for entry in self.meta.get("projects", []):
             pid = entry["id"]
             if pid == "default" or (self.projects_dir / pid / "project.json").is_file():
                 valid_projects.append(entry)
-        self.meta["projects"] = valid_projects
-        if not any(p["id"] == self.meta.get("activeProjectId") for p in valid_projects):
-            self.meta["activeProjectId"] = "default"
-        self._save_meta()
+        if valid_projects:
+            active_id = self.meta.get("activeProjectId")
+            if not any(p["id"] == active_id for p in valid_projects):
+                active_id = valid_projects[0]["id"]
+            self._save_meta(valid_projects, active_id)
+            self.active()
+        else:
+            self._add_project("我的画布", [])
 
-    def _save_meta(self):
-        atomic_write(self.meta_file, json.dumps(self.meta, ensure_ascii=False, indent=2).encode("utf-8"))
+    def _save_meta(self, projects, active_id):
+        next_meta = dict(self.meta, projects=projects, activeProjectId=active_id)
+        atomic_write(self.meta_file, json.dumps(next_meta, ensure_ascii=False, indent=2).encode("utf-8"))
+        self.meta = next_meta
 
     def canvas(self, project_id):
         with self.lock:
@@ -999,8 +1024,12 @@ class Workspace:
                 return self.canvases[project_id]
             if not any(p["id"] == project_id for p in self.meta["projects"]):
                 raise RequestError(404, "找不到该项目。")
-            folder = self.projects_dir / project_id
-            inst = Canvas(folder, originals_dir=None, project_id=project_id, initial_name="未命名项目", use_lock=False)
+            if project_id == "default":
+                inst = Canvas(self.directory, self.originals_dir, project_id=project_id,
+                              initial_name="小狐狸摆件" if self.originals_dir else "我的画布", use_lock=False)
+            else:
+                inst = Canvas(self.projects_dir / project_id, project_id=project_id,
+                              initial_name="未命名项目", use_lock=False)
             self.canvases[project_id] = inst
             return inst
 
@@ -1033,11 +1062,12 @@ class Workspace:
             return items
 
     def snapshot(self):
-        active = self.active()
-        snap = active.snapshot()
-        snap["projectId"] = active.project_id
-        snap["projects"] = self.project_list()
-        return snap
+        with self.lock:
+            active = self.active()
+            snap = active.snapshot()
+            snap["projectId"] = active.project_id
+            snap["projects"] = self.project_list()
+            return snap
 
     def rename_project(self, form):
         with self.lock:
@@ -1046,16 +1076,22 @@ class Workspace:
             new_name = c.rename(form.get("name"))
             return {"projectId": pid, "project": new_name, "projects": self.project_list()}
 
+    def _add_project(self, name, projects):
+        pid = "p-" + uuid.uuid4().hex[:10]
+        folder = self.projects_dir / pid
+        folder.mkdir()
+        try:
+            canvas = Canvas(folder, project_id=pid, initial_name=name, use_lock=False)
+            self._save_meta([*projects, {"id": pid, "createdAt": now()}], pid)
+        except Exception:
+            shutil.rmtree(folder)
+            raise
+        self.canvases[pid] = canvas
+
     def create_project(self, form):
         name = clean_text(form.get("name", "未命名项目"), 60, "项目名称")
         with self.lock:
-            pid = "p-" + uuid.uuid4().hex[:10]
-            folder = self.projects_dir / pid
-            c = Canvas(folder, originals_dir=None, project_id=pid, initial_name=name, use_lock=False)
-            self.canvases[pid] = c
-            self.meta["projects"].append({"id": pid, "createdAt": now()})
-            self.meta["activeProjectId"] = pid
-            self._save_meta()
+            self._add_project(name, self.meta["projects"])
             return self.snapshot()
 
     def switch_project(self, form):
@@ -1064,8 +1100,26 @@ class Workspace:
             raise RequestError(400, "请指定要切换的项目。")
         with self.lock:
             self.canvas(pid)
-            self.meta["activeProjectId"] = pid
-            self._save_meta()
+            self._save_meta(self.meta["projects"], pid)
+            return self.snapshot()
+
+    def delete_project(self, form):
+        pid = form.get("projectId")
+        if not isinstance(pid, str) or not pid:
+            raise RequestError(400, "请指定要删除的项目。")
+        with self.lock:
+            canvas = self.canvas(pid)
+            with canvas.lock:
+                if any(turn["status"] == "running" for turn in canvas.state.get("turns", [])):
+                    raise RequestError(409, "项目中有正在进行的对话或生图，请在完成后删除。")
+                remaining = [p for p in self.meta["projects"] if p["id"] != pid]
+                if remaining:
+                    active_id = self.meta["activeProjectId"]
+                    self._save_meta(remaining, remaining[0]["id"] if active_id == pid else active_id)
+                else:
+                    self._add_project("我的画布", [])
+                canvas.removed = True
+                del self.canvases[pid]
             return self.snapshot()
 
     def image_path(self, tail):
@@ -1159,6 +1213,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(project.upload(key, self.body(IMAGE_LIMIT), self.headers.get_content_type()))
         if path == "/api/project/rename":
             return self.json(workspace.rename_project(self.form()))
+        if path == "/api/nodes/position":
+            form = self.form()
+            return self.json(workspace.request_project(form).set_node_position(form))
         if path == "/api/handoff/mark":
             form = self.form()
             return self.json(workspace.request_project(form).set_handoff_mark(form))
@@ -1175,6 +1232,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(workspace.create_project(self.form()), 201)
         if path == "/api/projects/switch":
             return self.json(workspace.switch_project(self.form()))
+        if path == "/api/projects/delete":
+            return self.json(workspace.delete_project(self.form()))
         if path == "/api/projects/upload":
             query = parse_qs(address.query, keep_blank_values=True)
             if "projectId" in query:
@@ -1188,7 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
             form = self.form(SKETCH_FORM_LIMIT)
             return self.json(workspace.request_project(form).create(form), 201)
         if path == "/api/final":
-            return self.json(project.final(self.form()))
+            form = self.form()
+            return self.json(workspace.request_project(form).final(form))
         raise RequestError(404, "找不到该操作。")
 
     def dispatch(self, method):
