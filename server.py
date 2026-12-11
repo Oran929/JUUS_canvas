@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import socket
+from socketserver import TCPServer
 import struct
 import subprocess
 import sys
@@ -917,7 +918,10 @@ class LocalHTTPServer(ThreadingHTTPServer):
     def server_bind(self):
         if os.name == "nt":
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        return super().server_bind()
+        # The canvas listens on a numeric loopback address. HTTPServer's
+        # reverse DNS lookup can block for tens of seconds before listen().
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def main():

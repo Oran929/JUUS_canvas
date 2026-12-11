@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -75,6 +76,26 @@ class UpdateTests(unittest.TestCase):
     def selected_version(self):
         payload = canvas_update.select_payload(self.bundled, self.support)
         return (payload / "index.html").read_text(encoding="utf-8")
+
+    def test_loopback_server_listens_without_reverse_dns(self):
+        with patch.object(sys, "path", [str(ROOT), *sys.path]):
+            import server
+        with patch.object(socket, "getfqdn", side_effect=AssertionError("unexpected reverse DNS")):
+            listener = server.LocalHTTPServer(("127.0.0.1", 0), server.Handler)
+        with listener:
+            listener.timeout = 2
+            listener.workspace = server.Workspace(self.support / "project", None)
+            listener.identity = {"app": "Juu Studio Canvas", "instance": "loopback-test"}
+            self.addCleanup(listener.workspace.active().lock_file.close)
+            host, port = listener.server_address
+            self.assertEqual((listener.server_name, listener.server_port), (host, port))
+            client = HTTPConnection(host, port, timeout=2)
+            self.addCleanup(client.close)
+            client.request("GET", "/api/health")
+            listener.handle_request()
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(response.read()), listener.identity)
 
     def test_release_contains_only_core_files_and_matches_manifest(self):
         self.assertEqual(set(canvas_update.CORE_FILES), PAYLOAD_FILES)

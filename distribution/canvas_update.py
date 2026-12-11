@@ -241,6 +241,12 @@ def select_payload(bundled_dir, support_dir):
 
 
 def launch(bundled_dir, support_dir, server_args):
+    if os.name == "nt":
+        # Isolated Windows Python can default to a legacy code page when a
+        # launcher, CI runner or user redirects output to a pipe or log.
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, io.TextIOWrapper) and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     bundled = Path(bundled_dir).resolve()
     support = Path(support_dir).resolve()
     # A disconnected network volume must not hold up a local, offline launch.
