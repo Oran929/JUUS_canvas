@@ -39,7 +39,7 @@ def copy_packaged_runtimes(package, resources, staging):
     previous = extracted / f"{APP_NAME}.app/Contents/Resources"
     for arch in ("arm64", "x86_64"):
         runtime = f"runtime-{arch}"
-        run("lipo", "-verify_arch", arch, previous / runtime / "bin/python3")
+        run("lipo", previous / runtime / "bin/python3", "-verify_arch", arch)
         shutil.move(previous / runtime, resources / runtime)
 
 
@@ -56,7 +56,7 @@ def install_runtime(resources, arch, source, staging):
                 "--install-dir", downloads)
             source = downloads / target
     interpreter = source / "bin/python3.12"
-    run("lipo", "-verify_arch", arch, interpreter)
+    run("lipo", interpreter, "-verify_arch", arch)
     destination = resources / f"runtime-{arch}"
     (destination / "bin").mkdir(parents=True)
     shutil.copyfile(interpreter, destination / "bin/python3")

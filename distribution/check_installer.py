@@ -33,7 +33,7 @@ def check(package, repo, root):
         canvas = resources / "canvas"
         python = resources / f"runtime-{platform.machine()}/bin/python3"
         for arch in ("arm64", "x86_64"):
-            subprocess.run(["lipo", "-verify_arch", arch, resources / f"runtime-{arch}/bin/python3"],
+            subprocess.run(["lipo", resources / f"runtime-{arch}/bin/python3", "-verify_arch", arch],
                            check=True)
     else:
         raise ValueError("Use a native macOS or Windows runner to verify the installer")
