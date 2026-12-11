@@ -63,3 +63,30 @@ def stop_process_tree(proc):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def publish_image(workspace, temp_image, ext, prompt):
+    """The image is the commit marker: publish both metadata files before it."""
+    lock = workspace / ".publish-result.lock"
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError:
+        raise RuntimeError("另一项生成正在交付到这个目录。") from None
+    created = []
+    try:
+        if any((workspace / ("result" + suffix)).exists()
+               for suffix in (".png", ".jpg", ".jpeg", ".webp", ".prompt.txt", ".prompt.source")):
+            raise RuntimeError("该工作目录已有生成结果。")
+        if prompt:
+            for name, value in (("result.prompt.txt", prompt), ("result.prompt.source", "tool-call")):
+                path = workspace / name
+                with path.open("xb") as stream:
+                    created.append(path)
+                    stream.write(value.encode("utf-8"))
+        os.link(temp_image, workspace / ("result" + ext))
+    except BaseException:
+        for path in created:
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        lock.unlink(missing_ok=True)

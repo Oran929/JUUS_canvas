@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const CARD = { width: 286, height: 366, taskHeight: 104, gapX: 54, gapY: 76 };
+  const CARD = { width: 286, height: 366, taskHeight: 104, promptGap: 14, promptHeight: 150, gapX: 54, gapY: 76 };
   const NS = 'http://www.w3.org/2000/svg';
   const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
   const element = (tag, cls, text) => {
@@ -46,7 +46,32 @@
     return directions;
   }
 
+  function referencesFor(record) {
+    if (Array.isArray(record?.references)) return record.references;
+    if (!record?.reference) return [];
+    const ref = { ...record.reference };
+    if (record.placement) ref.placement = record.placement;
+    return [ref];
+  }
+
+  // Use the image's short edge as one unit, just like the raster delivered to the Agent.
+  function sketchOverlay(image, strokes) {
+    const unit = Math.min(image.naturalWidth, image.naturalHeight);
+    const w = unit ? image.naturalWidth / unit : 1;
+    const h = unit ? image.naturalHeight / unit : 1;
+    const layer = svg('svg', { class: 'sb-sketch', viewBox: '0 0 ' + w + ' ' + h,
+      'aria-hidden': true, fill: 'none', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+    for (const { points } of strokes) {
+      const path = points.map(([x, y], i) => (i ? 'L' : 'M') + x * w + ' ' + y * h).join(' ')
+        + (points.length === 1 ? ' l0 0' : '');
+      layer.append(svg('path', { d: path, stroke: 'white', 'stroke-width': .014 }),
+        svg('path', { d: path, class: 'sb-stroke', stroke: '#e32660', 'stroke-width': .008 }));
+    }
+    return layer;
+  }
+
   const progressLabels = { queued: '等待出图', running: '正在出图', done: '等待载入结果', error: '未完成' };
+  const promptLabels = { 'tool-call': '工具调用提示词', 'agent-reported': 'Agent 回报的提示词', 'task-delivery': '交付的提示词' };
 
   // Siblings in a single turn stay in the requested order as individual images finish.
   function layout(state) {
@@ -102,6 +127,7 @@
       item.x = left + (item.span - CARD.width) / 2;
       item.y = y;
       item.height = item.node ? CARD.height : CARD.taskHeight;
+      if (item.node?.generationPrompt) item.height += CARD.promptGap + CARD.promptHeight;
       height = Math.max(height, y + item.height);
       let next = left;
       for (const child of item.children) {
@@ -120,6 +146,8 @@
 
   class StudioBoard {
     static directionsFor(turn) { return directionsFor(turn); }
+    static referencesFor(record) { return referencesFor(record); }
+    static sketchOverlay(image, strokes) { return sketchOverlay(image, strokes); }
     static progressLabel(status) { return progressLabels[status] || '等待出图'; }
 
     constructor(container, callbacks = {}) {
@@ -134,6 +162,7 @@
       this.pointerMap = new Map();
       this.frames = new Map();
       this.cards = new Map();
+      this.prompts = new Map();
       this.state = { nodes: [], tasks: [] };
       container.classList.add('studio-board');
       container.tabIndex = 0;
@@ -174,11 +203,13 @@
     setData(state, ui = {}) {
       const nextUI = { ...this.ui, ...ui };
       const signature = JSON.stringify([
-        state.nodes.map(n => [n.id, n.label, n.url, n.source, n.variantTitle, n.parentId, n.reference, n.taskId, n.instruction]),
-        state.tasks.map(t => [t.id, t.baseId, t.reference, t.instruction, t.agent, t.status, t.resultId]),
+        state.projectId,
+        state.nodes.map(n => [n.id, n.label, n.url, n.source, n.variantTitle, n.parentId, referencesFor(n), n.sketch, n.taskId, n.instruction, n.generationPrompt, n.generationPromptSource]),
+        state.tasks.map(t => [t.id, t.baseId, referencesFor(t), t.sketch, t.instruction, t.agent, t.status, t.resultId]),
         (state.turns || []).map(t => [t.id, t.baseId, t.agent, t.mode, t.status, t.resultId, t.resultIds, t.variants, t.status === 'running' ? t.text : null]),
-        state.finalId, nextUI.baseId, nextUI.reference, nextUI.taskId
+        state.finalId, nextUI.baseId, nextUI.references, nextUI.sketch, nextUI.taskId, nextUI.mode
       ]);
+      if (nextUI.mode !== this.ui.mode || nextUI.baseId !== this.ui.baseId || state.projectId !== this.state.projectId) this.resetGesture();
       if (nextUI.baseId !== this.ui.baseId) this.comparison = null;
       this.ui = nextUI;
       this.state = state;
@@ -191,8 +222,15 @@
     render() {
       this.plan = layout(this.state);
       this.frames.clear();
+      for (const card of this.cards.values()) card.remove();
       this.cards.clear();
-      this.world.replaceChildren(this.lines);
+      // Keep prompt fields mounted while other versions refresh, including their native text selection.
+      for (const [id, prompt] of this.prompts) {
+        if (this.plan.items.get(id)?.node?.generationPrompt && this.promptProject === this.state.projectId) continue;
+        prompt.remove();
+        this.prompts.delete(id);
+      }
+      this.promptProject = this.state.projectId;
       this.lines.replaceChildren();
       this.world.style.width = this.plan.width + 'px';
       this.world.style.height = this.plan.height + 'px';
@@ -200,8 +238,10 @@
       this.lines.setAttribute('height', this.plan.height);
       const selectedTask = this.state.tasks.find(task => task.id === this.ui.taskId);
       const selectedNode = this.state.nodes.find(node => node.id === this.ui.baseId);
-      const selectedReference = selectedTask ? selectedTask.reference :
-        (this.ui.reference || selectedNode?.reference);
+      const draftRefs = referencesFor(this.ui);
+      const composing = draftRefs.length || this.ui.sketch || ['mark', 'sketch'].includes(this.ui.mode);
+      const historical = selectedTask || (!composing && selectedNode);
+      const selectedRefs = historical ? referencesFor(historical) : draftRefs;
       for (const item of this.plan.ordered) {
         const parent = this.plan.items.get(item.parent);
         if (parent) this.versionLine(parent, item);
@@ -209,14 +249,17 @@
         this.cards.set(item.id, card);
         card.style.left = item.x + 'px';
         card.style.top = item.y + 'px';
-        this.world.append(card);
+        const prompt = item.node?.generationPrompt ? this.renderPrompt(item) : null;
+        this.world.insertBefore(card, prompt);
       }
       const referenceTarget = selectedTask ?
         (selectedTask.resultId || 'pending:' + selectedTask.id) : this.ui.baseId;
-      if (selectedReference) {
-        this.markOverlay(selectedReference);
-        const from = this.plan.items.get(selectedReference.nodeId);
-        const to = this.plan.items.get(referenceTarget);
+      selectedRefs.forEach((ref, i) => this.markOverlay(ref, false, (historical ? '来源 ' : '#') + (i + 1)));
+      const sketch = historical ? historical.sketch : this.ui.sketch;
+      if (sketch) this.showSketch(sketch);
+      const to = this.plan.items.get(referenceTarget);
+      for (const source of new Set(selectedRefs.map(ref => ref.nodeId))) {
+        const from = this.plan.items.get(source);
         if (from && to && from !== to) this.referenceLine(from, to);
       }
       if (this.comparison) this.focusComparison(this.comparison, false);
@@ -226,9 +269,18 @@
     versionLine(parent, child) {
       const x1 = parent.x + CARD.width / 2, x2 = child.x + CARD.width / 2;
       const y1 = parent.y + parent.height, y2 = child.y, mid = (y1 + y2) / 2;
+      let path = 'M ' + x1 + ' ' + y1 + ' C ' + x1 + ' ' + mid + ', ' + x2 + ' ' + mid + ', ' + x2 + ' ' + y2;
+      if (parent.node?.generationPrompt) {
+        // The version branches from the image. Route its edge beside the attached prompt.
+        const side = x2 < x1 ? -1 : 1;
+        const edgeX = x1 + side * CARD.width / 2, bendX = edgeX + side * 16;
+        const edgeY = parent.y + CARD.height - 24;
+        path = 'M ' + edgeX + ' ' + edgeY + ' Q ' + bendX + ' ' + edgeY + ', ' + bendX + ' ' + (edgeY + 16) +
+          ' V ' + y1 + ' C ' + bendX + ' ' + mid + ', ' + x2 + ' ' + mid + ', ' + x2 + ' ' + y2;
+      }
       const isHighlighted = child.id === this.ui.baseId || parent.id === this.ui.baseId;
       this.lines.append(svg('path', {
-        d: 'M ' + x1 + ' ' + y1 + ' C ' + x1 + ' ' + mid + ', ' + x2 + ' ' + mid + ', ' + x2 + ' ' + y2,
+        d: path,
         fill: 'none',
         stroke: isHighlighted ? 'rgba(125, 211, 252, 0.85)' : 'rgba(125, 211, 252, 0.34)',
         'stroke-width': isHighlighted ? 2 : 1.5
@@ -244,7 +296,7 @@
     referenceLine(from, to) {
       const right = to.x > from.x || to.x === from.x;
       const x1 = from.x + (right ? CARD.width : 0), x2 = to.x + (right ? 0 : CARD.width);
-      const y1 = from.y + from.height * .47, y2 = to.y + to.height * .47;
+      const y1 = from.y + CARD.height * .47, y2 = to.y + (to.node ? CARD.height : CARD.taskHeight) * .47;
       let path;
       if (to.x === from.x) {
         const outer = x1 + 26;
@@ -289,6 +341,9 @@
       title.title = name;
       heading.append(title);
       if (direction && node.source) heading.append(element('small', 'sb-source', node.source));
+      if (!node.generationPrompt && node.generationPromptSource === 'unavailable') {
+        heading.append(element('small', 'sb-source', '本次未取得提示词原文'));
+      }
       head.append(element('span', 'sb-version', node.label), heading, flags);
 
       const media = element('div', 'sb-media');
@@ -331,6 +386,51 @@
       return card;
     }
 
+    renderPrompt(item) {
+      const node = item.node;
+      let panel = this.prompts.get(node.id);
+      if (!panel) {
+        panel = element('section', 'sb-prompt');
+        panel.dataset.promptFor = node.id;
+        const head = element('div', 'sb-prompt-head');
+        const title = element('strong');
+        const copy = element('button', 'sb-control', '复制全文');
+        copy.type = 'button';
+        copy.setAttribute('aria-live', 'polite');
+        const field = element('textarea', 'sb-prompt-text');
+        field.readOnly = true;
+        field.spellcheck = false;
+        let feedbackTimer;
+        copy.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(this.plan.items.get(node.id).node.generationPrompt);
+            copy.textContent = '已复制';
+          } catch {
+            field.focus({ preventScroll: true });
+            field.select();
+            copy.textContent = document.execCommand('copy') ? '已复制' : '已选中全文';
+          }
+          clearTimeout(feedbackTimer);
+          feedbackTimer = setTimeout(() => { copy.textContent = '复制全文'; }, 1600);
+        });
+        head.append(title, copy);
+        panel.append(head, field);
+        this.world.append(panel);
+        this.prompts.set(node.id, panel);
+      }
+      const label = node.label + ' · ' + (promptLabels[node.generationPromptSource] || '出图提示词');
+      panel.setAttribute('aria-label', label);
+      const field = panel.querySelector('textarea');
+      field.setAttribute('aria-label', label + '原文');
+      // textarea.value normalizes CRLF. Compare the original value to preserve the selection on refresh.
+      if (field.defaultValue !== node.generationPrompt) field.defaultValue = node.generationPrompt;
+      panel.querySelector('strong').textContent = label;
+      panel.style.left = item.x + 'px';
+      panel.style.top = (item.y + CARD.height + CARD.promptGap) + 'px';
+      panel.style.height = CARD.promptHeight + 'px';
+      return panel;
+    }
+
     makeTask(task) {
       const card = element('div', 'sb-task' + (task.id === this.ui.taskId ? ' is-active' : ''));
       card.dataset.taskId = task.id;
@@ -343,13 +443,60 @@
       return card;
     }
 
-    markOverlay(ref, temporary = false) {
+    markOverlay(ref, temporary = false, label = '') {
       const frame = this.frames.get(ref.nodeId);
       if (!frame) return;
-      const selector = temporary ? '.sb-selection.is-draft' : '.sb-selection:not(.is-draft)';
-      const overlay = frame.querySelector(selector) || element('div', 'sb-selection' + (temporary ? ' is-draft' : ''));
+      const transient = temporary && frame.querySelector('.sb-selection.is-draft');
+      const overlay = transient || element('div', 'sb-selection' + (temporary ? ' is-draft' : ''));
+      if (label) overlay.append(element('span', 'sb-selection-number', label));
       Object.assign(overlay.style, { left: (100 * ref.x) + '%', top: (100 * ref.y) + '%', width: (100 * ref.w) + '%', height: (100 * ref.h) + '%' });
       frame.append(overlay);
+    }
+
+    showSketch(sketch) {
+      const frame = this.frames.get(sketch.nodeId), img = frame?.querySelector('img');
+      if (!img) return;
+      const show = () => frame.append(sketchOverlay(img, sketch.strokes));
+      if (img.naturalWidth) show();
+      else img.addEventListener('load', show, { once: true });
+    }
+
+    sampleStroke(g, e, final = false) {
+      const b = g.bounds;
+      const x = +clamp((e.clientX - b.left) / b.width, 0, 1).toFixed(5);
+      const y = +clamp((e.clientY - b.top) / b.height, 0, 1).toFixed(5);
+      const last = g.points[g.points.length - 1];
+      if (last && ((last[0] === x && last[1] === y) ||
+          (!final && Math.hypot((x - last[0]) * b.width, (y - last[1]) * b.height) < 1))) return;
+      g.points.push([x, y]);
+    }
+
+    previewStroke(g) {
+      const frame = this.frames.get(g.id);
+      if (!frame) return;
+      if (!g.layer || g.layer.parentNode !== frame) {
+        g.layer = sketchOverlay(frame.querySelector('img'), []);
+        g.layer.classList.add('is-draft');
+        g.layer.append(svg('polyline', { stroke: 'white', 'stroke-width': .014 }),
+          svg('polyline', { class: 'sb-stroke', stroke: '#e32660', 'stroke-width': .008 }));
+        frame.append(g.layer);
+        g.rendered = 0;
+      }
+      const box = g.layer.viewBox.baseVal;
+      while (g.rendered < g.points.length) {
+        const [x, y] = g.points[g.rendered];
+        for (const line of g.layer.children) {
+          const p = g.layer.createSVGPoint();
+          p.x = x * box.width; p.y = y * box.height;
+          line.points.appendItem(p);
+          if (!g.rendered) {
+            const dot = g.layer.createSVGPoint();
+            dot.x = p.x; dot.y = p.y;
+            line.points.appendItem(dot);
+          }
+        }
+        g.rendered++;
+      }
     }
 
     localPoint(clientX, clientY) {
@@ -441,6 +588,7 @@
       board.addEventListener('pointerup', e => this.pointerEnd(e, false));
       board.addEventListener('pointercancel', e => this.pointerEnd(e, true));
       board.addEventListener('wheel', e => {
+        if (!e.ctrlKey && !e.metaKey && e.target.closest('.sb-prompt-text')) return;
         e.preventDefault();
         this.autoFit = false;
         this.comparison = null;
@@ -453,6 +601,7 @@
         }
       }, { passive: false });
       board.addEventListener('keydown', e => {
+        if (e.target.closest('.sb-prompt')) return;
         const frame = e.target.closest?.('.sb-frame');
         if (frame && this.ui.mode === 'mark' && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(e.key)) {
           if (frame.hasAttribute('data-failed')) return;
@@ -470,7 +619,7 @@
     }
 
     discardDraft() {
-      this.world.querySelectorAll('.sb-selection.is-draft').forEach(el => el.remove());
+      this.world.querySelectorAll('.sb-selection.is-draft,.sb-sketch.is-draft').forEach(el => el.remove());
       this.keyboardRef = null;
     }
 
@@ -482,7 +631,12 @@
         r = { nodeId, x: .35, y: .35, w: .3, h: .3 };
       }
       if (e.key === 'Escape') { this.discardDraft(); this.callbacks.onMode?.('select'); return; }
-      if (e.key === 'Enter') { this.discardDraft(); this.callbacks.onReference?.(r); this.callbacks.onMode?.('select'); return; }
+      if (e.key === 'Enter') {
+        this.discardDraft();
+        this.callbacks.onReference?.(r);
+        this.frames.get(nodeId)?.focus({ preventScroll: true });
+        return;
+      }
       const dx = e.key === 'ArrowRight' ? .025 : e.key === 'ArrowLeft' ? -.025 : 0;
       const dy = e.key === 'ArrowDown' ? .025 : e.key === 'ArrowUp' ? -.025 : 0;
       if (e.shiftKey) { r.w = clamp(r.w + dx, .025, 1 - r.x); r.h = clamp(r.h + dy, .025, 1 - r.y); }
@@ -498,7 +652,7 @@
     }
 
     pointerStart(e) {
-      if ((e.button !== 0 && e.button !== 1) || e.target.closest('button') || !this.world) return;
+      if ((e.button !== 0 && e.button !== 1) || e.target.closest('button,.sb-prompt') || !this.world) return;
       this.pointerMap.set(e.pointerId, { x: e.clientX, y: e.clientY });
       this.container.setPointerCapture(e.pointerId);
       if (this.pointerMap.size === 2) {
@@ -522,6 +676,10 @@
         this.discardDraft();
         const bounds = frame.getBoundingClientRect();
         this.gesture = { type: 'mark', start, bounds, id: frame.dataset.imageId };
+      } else if (this.ui.mode === 'sketch' && frame && frame.dataset.imageId === this.ui.baseId && frame.querySelector('img').naturalWidth) {
+        const g = this.gesture = { type: 'sketch', bounds: frame.getBoundingClientRect(), id: this.ui.baseId, points: [] };
+        this.sampleStroke(g, e);
+        this.previewStroke(g);
       } else if (this.ui.mode === 'select') this.gesture = { type: 'select', start, card };
     }
 
@@ -552,6 +710,12 @@
         this.ty = g.ty + e.clientY - g.start.y;
         this.transform();
       } else if (g.type === 'mark') this.markOverlay(this.region(g, e.clientX, e.clientY), true);
+      else if (g.type === 'sketch') {
+        const events = e.getCoalescedEvents?.() || [];
+        for (const sample of events) this.sampleStroke(g, sample);
+        this.sampleStroke(g, e);
+        this.previewStroke(g);
+      }
     }
 
     pointerEnd(e, cancelled) {
@@ -563,7 +727,9 @@
         const ref = this.region(g, e.clientX, e.clientY);
         if (ref.w * g.bounds.width < 4 || ref.h * g.bounds.height < 4) return;
         this.callbacks.onReference?.(ref);
-        this.callbacks.onMode?.('select');
+      } else if (g.type === 'sketch') {
+        this.sampleStroke(g, e, true);
+        this.callbacks.onStroke?.(g.id, g.points);
       } else if (g.type === 'select' && Math.hypot(e.clientX - g.start.x, e.clientY - g.start.y) < 6) {
         if (g.card.dataset.nodeId) this.callbacks.onBase?.(g.card.dataset.nodeId);
         else if (g.card.dataset.taskId) this.callbacks.onTask?.(g.card.dataset.taskId);

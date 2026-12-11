@@ -11,7 +11,8 @@ import threading
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 from uuid import UUID
-from membership_cli import find_client, process_options, stop_process_tree, WINDOWS_ENV
+from features.sketch import render_reference_sheets
+from membership_cli import find_client, process_options, publish_image, stop_process_tree, WINDOWS_ENV
 
 
 BINARY = Path(__file__).resolve().parent / ".local" / "bin" / "agy"
@@ -41,7 +42,9 @@ tools:
 You are the designer's Chinese-speaking visual partner. Use the supplied base,
 reference and conversation. For discussion, answer normally in Chinese. Only
 when the designer asks to generate, draw, or edit, call generate_image once.
-For an edit pass the base and reference file paths to the image tool. The host
+For an edit use the exact ImagePaths list the canvas provides. A hand-drawn
+base already includes the original. A numbered reference sheet represents
+individual design details to incorporate in the requested product. The host
 collects the actual tool artifact, so do not copy files or print local paths.
 If generation fails tell the designer. Never present an existing image as new.
 """
@@ -76,39 +79,79 @@ def _session_id(value):
         return None
 
 
-def _artifact(session, sub_sessions):
+def _transcript_images(transcript, roots):
     """Only accept media from the tool result immediately after generate_image."""
-    ids = [session, *sorted(sub_sessions)]
-    roots = {BRAIN / item for item in ids if item}
-    images = []
-    for root in roots:
-        transcript = root / ".system_generated/logs/transcript.jsonl"
-        if not transcript.is_file() or transcript.resolve() != transcript:
-            continue
-        waiting_for_image = False
-        with transcript.open(encoding="utf-8") as stream:
-            for line in stream:
+    waiting_for_image = False
+    prompt = None
+    with transcript.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
                 event = json.loads(line)
-                if event.get("type") == "PLANNER_RESPONSE":
-                    waiting_for_image = any(call.get("name") == "generate_image"
-                                            for call in event.get("tool_calls", []))
-                    continue
-                if not waiting_for_image or event.get("type") != "GENERIC" or event.get("status") != "DONE":
-                    continue
-                for media in event.get("media", []):
-                    parts = urlsplit(media.get("uri", ""))
-                    if parts.scheme != "file" or parts.netloc:
-                        continue
-                    path = Path(url2pathname(parts.path))
-                    if path.parent not in roots or path.resolve() != path or not path.is_file():
-                        continue
-                    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(media.get("mime_type"))
-                    if ext and 0 < path.stat().st_size <= MAX_IMAGE_BYTES:
-                        images.append((path, ext))
+            except ValueError:
                 waiting_for_image = False
-    if len(set(images)) > 1:
+                continue
+            if not isinstance(event, dict):
+                waiting_for_image = False
+                continue
+            if event.get("type") == "PLANNER_RESPONSE":
+                calls = event.get("tool_calls") or []
+                waiting_for_image = isinstance(calls, list) and any(
+                    isinstance(call, dict) and call.get("name") == "generate_image" for call in calls)
+                # In the compact transcript tool_calls can contain shortened strings.
+                prompt = None
+                truncated = any(isinstance(field, str) and field.startswith("tool_calls")
+                                for field in event.get("truncated_fields") or [])
+                if waiting_for_image and len(calls) == 1 and not truncated:
+                    args = calls[0].get("args")
+                    if isinstance(args, dict):
+                        value = args.get("Prompt")
+                        # Compact logs serialize string arguments as JSON literals.
+                        # Full logs already contain the exact input, including any
+                        # quote characters intentionally supplied by the agent.
+                        if (transcript.name == "transcript.jsonl" and isinstance(value, str)
+                                and value.startswith('"')):
+                            try:
+                                value = json.loads(value)
+                            except ValueError:
+                                value = None
+                        if isinstance(value, str) and value.strip():
+                            prompt = value
+                continue
+            if not waiting_for_image or event.get("type") != "GENERIC" or event.get("status") != "DONE":
+                continue
+            for media in event.get("media", []):
+                parts = urlsplit(media.get("uri", ""))
+                if parts.scheme != "file" or parts.netloc:
+                    continue
+                path = Path(url2pathname(parts.path))
+                if path.parent not in roots or path.resolve() != path or not path.is_file():
+                    continue
+                ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(media.get("mime_type"))
+                if ext and 0 < path.stat().st_size <= MAX_IMAGE_BYTES:
+                    yield path, ext, prompt
+            waiting_for_image = False
+
+
+def _artifact(session, sub_sessions):
+    roots = {BRAIN / item for item in (session, *sub_sessions) if item}
+    images = {}
+    for root in roots:
+        logs = root / ".system_generated/logs"
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            path = logs / name
+            if not path.is_file() or path.resolve() != path:
+                continue
+            for image, ext, prompt in _transcript_images(path, roots):
+                prompts = images.setdefault((image, ext), {})
+                if prompt:
+                    prompts.setdefault(name, set()).add(prompt)
+    if len(images) > 1:
         raise RuntimeError("Antigravity 返回了多张图片，本轮没有自动选定其中一张。")
-    return images[0] if images else None
+    if images:
+        (path, ext), records = next(iter(images.items()))
+        prompts = records.get("transcript_full.jsonl") or records.get("transcript.jsonl", set())
+        return path, ext, next(iter(prompts)) if len(prompts) == 1 else None
+    return None
 
 
 def _reply(text):
@@ -127,6 +170,29 @@ def _error(message):
     return "Antigravity 调用失败，请检查网络和 CLI 的 Google 登录状态后重试。"
 
 
+def image_tool_inputs(files, workspace):
+    # The membership tool accepts three paths. The annotated base contains the
+    # whole original. The remaining slots carry every selected detail in order.
+    base = next((p for p in files if p.name == "base-sketch.png"), None)
+    if base is None:
+        base = next((p for p in files if p.stem == "base"), None)
+    crops = [p for p in files if re.fullmatch(r"reference(?:-[0-9]+)?-detail\.png", p.name)]
+    inputs = [base] if base else []
+    notes = []
+    if len(inputs) + len(crops) > 3:
+        for sheet, numbers in render_reference_sheets(crops, workspace, max_sheets=2):
+            inputs.append(sheet)
+            labels = "、".join(f"#{n}" for n in numbers)
+            notes.append(f"{sheet.name} 包含参考 {labels}，按画布上的编号取用各格，只在最终产品上体现指定细节。")
+    else:
+        inputs.extend(crops)
+    if not inputs:
+        inputs = files
+    paths = json.dumps([str(p) for p in inputs], ensure_ascii=False)
+    notes.append("本轮如需出图，使用下列 ImagePaths：" + paths)
+    return "\n".join(notes)
+
+
 def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
     workspace = Path(workspace).resolve()
     binary = find_client("agy", BINARY)
@@ -142,7 +208,10 @@ def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
     image_note = ("本轮明确要求出图，现在调用内置 generate_image 生成一张。" if want_image else
                   "按本轮用户原意：讨论时只回复文字，明确要求生成或改图时调用内置 generate_image。")
     attachments = "\n".join(str(item) for item in files)
-    message = prompt if text_only else f"本轮素材的绝对路径（按输入顺序）：\n{attachments}\n\n{prompt}\n\n{image_note}"
+    message = prompt
+    if not text_only:
+        tool_inputs = image_tool_inputs(files, workspace) if files else ""
+        message = f"本轮可查阅的素材：\n{attachments}\n\n{prompt}\n\n{tool_inputs}\n{image_note}"
     settings = SETTINGS
     if text_only:
         settings = dict(SETTINGS, permissions={"deny": [*SETTINGS["permissions"]["deny"], "generate_image(*)"]})
@@ -205,15 +274,14 @@ def _run_client(argv, workspace, input_stream, on_text, want_image):
 
     artifact = _artifact(session, sub_sessions) if generation_started or want_image else None
     if artifact:
-        source, ext = artifact
-        dest = workspace / ("result" + ext)
+        source, ext, prompt = artifact
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(dir=workspace, delete=False) as tmp:
                 temp_path = Path(tmp.name)
                 with source.open("rb") as original:
                     shutil.copyfileobj(original, tmp)
-            os.link(temp_path, dest)
+            publish_image(workspace, temp_path, ext, prompt)
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)

@@ -13,7 +13,7 @@ const draftPrefix = "juu:fox-canvas:chat:3:";
 const migratedKey = "juu:fox-canvas:chat:legacy-owner";
 const panelKey = "juu:fox-canvas:agent-open:1";
 const projectDrafts = new Map();
-const emptyDraft = projectId => ({ projectId, baseId: null, reference: null, placement: null, agent: "Codex", messages: {}, outbox: {} });
+const emptyDraft = projectId => ({ projectId, baseId: null, references: [], sketch: null, sketchesByBase: {}, agent: "Codex", messages: {}, outbox: {} });
 let draft = emptyDraft(null);
 const sendKey = (agent, projectId = draft.projectId) => projectId + "/" + agent;
 
@@ -41,8 +41,7 @@ function legacyDraft(snapshot) {
       messages[name] = message.text;
     }
   }
-  return { ...emptyDraft(snapshot.projectId), agent, baseId: old.baseId, reference: old.reference,
-    placement: old.placement, messages, outbox };
+  return { ...emptyDraft(snapshot.projectId), agent, baseId: old.baseId, references: StudioBoard.referencesFor(old), messages, outbox };
 }
 
 function activateDraft(snapshot) {
@@ -53,7 +52,10 @@ function activateDraft(snapshot) {
   if (!next) {
     const saved = readStored(draftPrefix + projectId);
     const migrated = saved ? null : legacyDraft(snapshot);
-    next = { ...emptyDraft(projectId), ...(saved || migrated), projectId };
+    const stored = saved || migrated;
+    next = { ...emptyDraft(projectId), ...stored, references: StudioBoard.referencesFor(stored), projectId };
+    delete next.reference;
+    delete next.placement;
     projectDrafts.set(projectId, next);
     if (migrated && saveDraft(next)) {
       try { localStorage.setItem(migratedKey, JSON.stringify(projectId)); } catch {}
@@ -86,7 +88,7 @@ let renamingProject = false, projectMenuOpen = false, agentMenuOpen = false;
 let logSignature = "", logAgent = null;
 let requestedCompare = new URLSearchParams(location.hash.slice(1)).get("compare");
 let signature = "", readCounter = 0, renderedCounter = 0, toastTimer;
-let editPlacement = null, placementAspect = 1, editDrag = null, composeEpoch = 0;
+let editPlacement = null, editReference = null, placementAspect = 1, editDrag = null, composeEpoch = 0;
 const imageCache = new Map();
 const nodeFor = (id) => state.nodes.find(item => item.id === id);
 const taskFor = (id) => state.tasks.find(item => item.id === id);
@@ -251,27 +253,55 @@ function updateCreate() {
   $("createHint").textContent = hint;
 }
 
+function selectBase(id) {
+  if (draft.baseId === id) return;
+  if (draft.sketch) draft.sketchesByBase[draft.baseId] = draft.sketch;
+  draft.sketch = draft.sketchesByBase[id] || null;
+  delete draft.sketchesByBase[id];
+  draft.baseId = id;
+  // Placements belong to the old base. Keep the source crops for the new one.
+  draft.references = draft.references.map(({ placement, ...crop }) => crop);
+  ++composeEpoch;
+}
+
+function updateSketch(strokes) {
+  draft.sketch = strokes.length ? { nodeId: draft.baseId, strokes } : null;
+  if (!saveDraft()) notify("浏览器未能保存手绘草稿，本页仍可继续使用。");
+  render();
+}
+
 const board = new window.StudioBoard($("stage"), {
   onBase(id) {
     if (!nodeFor(id)) return;
-    if (draft.baseId !== id) draft.placement = null;
-    draft.baseId = id; activeTask = null; clearCompareLink();
+    selectBase(id); mode = "select"; activeTask = null; clearCompareLink();
     saveDraft(); render();
   },
   onAgent(id) {
     if (nodeFor(id)) {
-      if (draft.baseId !== id) draft.placement = null;
-      draft.baseId = id; activeTask = null; clearCompareLink();
+      selectBase(id); mode = "select"; activeTask = null; clearCompareLink();
       saveDraft(); render();
     }
     setAgentOpen(true, { focusInput: true });
   },
   onReference(ref) {
     if (!ref || !nodeFor(ref.nodeId)) return;
-    draft.reference = ref; draft.placement = null; mode = "select"; activeTask = null;
+    draft.references = [...draft.references, ref];
+    activeTask = null;
     saveDraft(); render();
-    setAgentOpen(true);
-    notify("已圈选参考局部，可在右侧弹窗直接描述要求或试摆。");
+    if (window.innerWidth >= 1040) setAgentOpen(true);
+    $("refList").lastElementChild?.scrollIntoView({ block: "nearest" });
+    notify("已添加参考 #" + draft.references.length + "，可继续圈选。");
+  },
+  onStroke(id, points) {
+    if (mode !== "sketch" || id !== draft.baseId) return;
+    const strokes = draft.sketch?.strokes || [];
+    const count = strokes.reduce((sum, stroke) => sum + stroke.points.length, points.length);
+    if (strokes.length >= 256 || count > 16000) {
+      notify("本轮手绘已达到上限，请先撤销一笔或发出本轮。");
+      return;
+    }
+    activeTask = null;
+    updateSketch([...strokes, { points }]);
   },
   onTask(id) {
     const turn = state.turns.find(t => t.id === id);
@@ -288,18 +318,28 @@ const board = new window.StudioBoard($("stage"), {
 });
 
 function setMode(next) {
+  if (next === "sketch" && !nodeFor(draft.baseId)) return;
+  if (next === "sketch" && window.innerWidth < 1040) setAgentOpen(false);
   mode = next; renderBoard();
 }
 function renderBoard() {
-  board.setData(state, { baseId: draft.baseId, reference: draft.reference, mode, taskId: activeTask });
+  board.setData(state, { baseId: draft.baseId, references: draft.references, sketch: draft.sketch, mode, taskId: activeTask });
   document.querySelectorAll(".tool[data-mode]").forEach(el => {
     const active = el.dataset.mode === mode;
     el.classList.toggle("active", active); el.setAttribute("aria-pressed", active);
+    if (el.dataset.mode === "sketch") el.disabled = !draft.baseId;
   });
+  const count = draft.sketch?.strokes.length || 0;
+  $("sketchRow").hidden = mode !== "sketch";
+  $("sketchCount").textContent = "底稿 " + nodeLabel(draft.baseId) + " · " + count + " 笔";
+  $("undoSketch").disabled = $("clearSketch").disabled = !count;
   $("pickRef").classList.toggle("armed", mode === "mark");
+  $("pickRef").setAttribute("aria-pressed", String(mode === "mark"));
+  $("pickRef").querySelector("span").textContent = mode === "mark" ? "完成圈选" : (draft.references.length ? "继续圈选" : "圈选参考");
   $("stageHint").textContent = {
     select: "点击图卡切换底稿 · " + shortcutModifier + "K 呼出或收起 Agent 弹窗",
-    mark: "在任意一张图上拖出局部参考范围 · Esc 退出",
+    mark: "在同一张或不同图片上连续拖出参考范围 · Esc 完成",
+    sketch: "在底稿上拖动绘制 · Esc 完成",
     pan: "拖动画布自由浏览 · 滚轮缩放"
   }[mode];
 }
@@ -327,6 +367,53 @@ function cropToCanvas(canvas, img, box, maxSize, contain = false) {
   ctx.drawImage(img, box.x * img.naturalWidth, box.y * img.naturalHeight, sw, sh,
     (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
 }
+
+function referenceSummary(record) {
+  return StudioBoard.referencesFor(record).map((ref, i) =>
+    "参考 #" + (i + 1) + " " + nodeLabel(ref.nodeId) + (ref.placement ? "（已试摆）" : "")
+  ).join("、");
+}
+
+let referenceListStamp = "";
+function renderReferences() {
+  const list = $("refList");
+  const stamp = JSON.stringify([draft.projectId, draft.baseId, draft.references.map(ref => {
+    const node = nodeFor(ref.nodeId);
+    return [ref, node?.label, node?.url, node && nameFor(node)];
+  })]);
+  if (referenceListStamp === stamp) return;
+  referenceListStamp = stamp;
+  list.hidden = !draft.references.length;
+  const rows = draft.references.map((ref, i) => {
+    const node = nodeFor(ref.nodeId);
+    const label = "#" + (i + 1) + " · " + node.label;
+    const row = element("li", undefined, "ref-row");
+    const thumb = element("canvas");
+    thumb.width = 144; thumb.height = 144;
+    thumb.setAttribute("aria-hidden", "true");
+    loadImage(node.url).then(img => cropToCanvas(thumb, img, ref, 144, true)).catch(() => {
+      thumb.title = "参考缩略图暂时无法载入";
+    });
+    const title = element("strong", label + " · " + nameFor(node));
+    title.title = title.textContent;
+    const actions = element("div", undefined, "ref-links");
+    const compose = button(ref.placement ? "调位置 ↗" : "试摆 ↗", "link-button", () => openPlacement(draft.references[i]));
+    compose.setAttribute("aria-label", "试摆参考 " + label);
+    compose.disabled = !draft.baseId;
+    const remove = button("移除", "link-button quiet", () => {
+      draft.references = draft.references.filter((_, index) => index !== i);
+      saveDraft(); render();
+      const next = list.children[Math.min(i, list.children.length - 1)];
+      (next?.querySelector(".quiet") || $("pickRef")).focus({ preventScroll: true });
+    });
+    remove.setAttribute("aria-label", "移除参考 " + label);
+    actions.append(compose, remove);
+    row.append(thumb, title, actions);
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
 function renderProjectList() {
   const list = $("projectList");
   if (!list) return;
@@ -413,6 +500,14 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
   const switched = projectId !== previous.projectId;
   state = { ...next, projectId, turns: next.turns || [], providers: next.providers || {}, projects: next.projects || [] };
   activateDraft(state);
+  const referencePrompt = state.referencePrompt || "";
+  const refCard = $("referencePromptCard");
+  if (refCard.hidden || switched) refCard.open = !!referencePrompt;
+  refCard.hidden = false;
+  if ($("referencePromptText").textContent !== referencePrompt) {
+    $("referencePromptText").textContent = referencePrompt;
+  }
+  $("editReferencePrompt").textContent = referencePrompt ? "编辑原文" : "添加原文";
   signature = JSON.stringify(next);
   directionTitles.clear();
   for (const turn of state.turns) {
@@ -425,20 +520,18 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
     if (queued && state.turns.some(t => t.id === queued.id && t.agent === agent)) acknowledge(queued);
   }
   if (switched) {
-    activeTask = null; logSignature = ""; ++composeEpoch;
+    activeTask = null; mode = "select"; logSignature = ""; ++composeEpoch;
     for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   }
   if (!nodeFor(draft.baseId)) {
-    draft.baseId = state.nodes[0]?.id || null;
-    draft.reference = null;
-    draft.placement = null;
+    selectBase(state.nodes[0]?.id || null);
     activeTask = null;
     logSignature = "";
     saveDraft();
   }
-  if (draft.reference && !nodeFor(draft.reference.nodeId)) {
-    draft.reference = null;
-    draft.placement = null;
+  if (draft.references.some(ref => !nodeFor(ref.nodeId))) {
+    draft.references = draft.references.filter(ref => nodeFor(ref.nodeId));
+    saveDraft();
   }
   if (switched || resetView) {
     board.autoFit = true;
@@ -490,9 +583,10 @@ async function uploadCanvasImage(file) {
       body: file
     });
     await refresh();
+    if (owner.sketch) owner.sketchesByBase[owner.baseId] = owner.sketch;
     owner.baseId = node.id;
-    owner.reference = null;
-    owner.placement = null;
+    owner.sketch = null;
+    owner.references = [];
     saveDraft(owner);
     if (draft === owner && nodeFor(node.id)) {
       render();
@@ -519,22 +613,15 @@ function render() {
     const img = element("img"); img.src = base.url; img.alt = "";
     const meta = element("div", undefined, "base-meta");
     meta.append(element("strong", base.label + " · " + nameFor(base)), element("small", (isDefaultOriginal(base) && originalFiles[base.id]) || base.source));
+    if (draft.sketch) meta.append(button("手绘 " + draft.sketch.strokes.length + " 笔", "link-button", () => previewSketch(draft.sketch)));
     baseRow.append(img, meta);
   } else {
     const meta = element("div", undefined, "base-meta");
     meta.append(element("strong", "空白画布"), element("small", "直接描述即可从零出图"));
     baseRow.append(meta);
   }
-  const ref = draft.reference, refNode = ref && nodeFor(ref.nodeId);
-  $("pickRef").hidden = !!refNode; $("clearRef").hidden = !refNode; $("refRow").hidden = !refNode;
   $("pickRef").disabled = !state.nodes.length;
-  if (refNode) {
-    $("refTitle").textContent = refNode.label + " · " + nameFor(refNode);
-    $("compose").textContent = draft.placement ? "调位置 ↗" : "试摆 ↗";
-    loadImage(refNode.url).then(img => {
-      if (draft.reference === ref) cropToCanvas($("refThumb"), img, ref, 144, true);
-    }).catch(showError);
-  }
+  renderReferences();
   renderAgentMenu();
   $("instructionLabel").textContent = "给 " + draft.agent + " 发消息";
   renderChat();
@@ -569,8 +656,7 @@ async function refresh() {
 }
 function focusNode(id) {
   if (!nodeFor(id)) return;
-  if (draft.baseId !== id) draft.placement = null;
-  draft.baseId = id; mode = "select"; activeTask = null; clearCompareLink();
+  selectBase(id); mode = "select"; activeTask = null; clearCompareLink();
   saveDraft(); render(); board.focus(id);
 }
 function renderHistory() {
@@ -610,8 +696,8 @@ function renderTask() {
   $("taskTitle").textContent = statusNames[task.status] || "任务详情";
   $("taskKicker").textContent = task.agent + " / 底稿 " + nodeLabel(task.baseId);
   const content = $("taskContent"); content.replaceChildren();
-  const refs = task.reference ? "参考 " + nodeLabel(task.reference.nodeId) + " 的圈选局部" : "仅用底稿";
-  content.append(element("p", refs + (task.placement ? " · 已附试摆位置" : ""), "meta-line"), element("div", task.instruction, "task-brief"));
+  content.append(element("p", referenceSummary(task) || (task.sketch ? "底稿与手绘" : "仅用底稿"), "meta-line"), element("div", task.instruction, "task-brief"));
+  if (task.sketch) content.append(button("查看底稿手绘", "link-button", () => previewSketch(task.sketch)));
   if (task.status === "completed") {
     content.append(button("定位结果 " + nodeLabel(task.resultId), "primary", () => { $("taskDialog").close(); focusNode(task.resultId); }));
     return;
@@ -721,14 +807,31 @@ function renderTurnResults(section, turn, directions) {
   });
 }
 
+function previewSketch(sketch) {
+  const node = nodeFor(sketch?.nodeId);
+  if (!node) return;
+  const img = element("img");
+  img.alt = "底稿 " + node.label;
+  const holder = $("sketchPreview");
+  holder.replaceChildren(img);
+  img.onload = () => {
+    if (holder.firstChild === img) holder.append(StudioBoard.sketchOverlay(img, sketch.strokes));
+  };
+  img.onerror = () => { if (holder.firstChild === img) notify("底稿图片暂时无法载入。"); };
+  img.src = node.url;
+  $("sketchTitle").textContent = "底稿 " + node.label + " · 手绘 " + sketch.strokes.length + " 笔";
+  openDialog($("sketchDialog"));
+}
+
 function showTurn(turn) {
   const section = element("article", undefined, "chat-turn");
   section.dataset.turnId = turn.id;
   const top = element("header", undefined, "message-head is-user");
   const context = ["底稿 " + nodeLabel(turn.baseId)];
-  if (turn.reference?.nodeId) context.push("参考 " + nodeLabel(turn.reference.nodeId));
+  if (StudioBoard.referencesFor(turn).length) context.push(referenceSummary(turn));
   if (turn.mode === "image") context.push("直接出图");
   top.append(element("small", context.join(" · ")));
+  if (turn.sketch) top.append(button("查看手绘 " + turn.sketch.strokes.length + " 笔", "link-button", () => previewSketch(turn.sketch)));
   section.append(top, element("div", turn.text, "chat-text chat-user"));
   const author = element("header", undefined, "message-head is-agent");
   author.append(makeAgentAvatar(), element("span", turn.agent));
@@ -770,7 +873,9 @@ function renderChat() {
   for (const turn of turns) log.append(showTurn(turn));
   if (pending && !turns.some(t => t.id === pending.id)) {
     const box = element("article", undefined, "chat-turn");
-    box.append(element("header", "底稿 " + nodeLabel(pending.baseId), "message-head is-user"), element("div", pending.text, "chat-text chat-user"));
+    const context = ["底稿 " + nodeLabel(pending.baseId), referenceSummary(pending),
+      pending.sketch && "手绘 " + pending.sketch.strokes.length + " 笔"].filter(Boolean).join(" · ");
+    box.append(element("header", context, "message-head is-user"), element("div", pending.text, "chat-text chat-user"));
     if (sending.has(sendKey(agent))) box.append(element("p", "正在发送…", "chat-state"));
     else {
       box.append(element("p", sendErrors[sendKey(agent)] || "发送结果待确认。重试会使用原消息编号。", "chat-state chat-error"));
@@ -787,8 +892,9 @@ function createTurn(mode) {
   if ((mode === "image" ? $("generate") : $("create")).disabled) return;
   const agent = draft.agent;
   const payload = { id: crypto.randomUUID(), projectId: draft.projectId, agent, baseId: draft.baseId,
-    reference: draft.reference, placement: draft.placement, text: draft.messages[agent].trim(), mode };
+    references: draft.references, sketch: draft.sketch, text: draft.messages[agent].trim(), mode };
   draft.outbox[agent] = payload; saveDraft();
+  setMode("select");
   deliver(payload);
 }
 
@@ -820,26 +926,45 @@ async function deliver(payload) {
   }
 }
 
-async function openPlacement() {
-  const ref = draft.reference, base = nodeFor(draft.baseId);
+async function openPlacement(ref) {
+  const base = nodeFor(draft.baseId);
   if (!ref || !base) return;
   const epoch = ++composeEpoch;
   try {
-    const [baseImg, refImg] = await Promise.all([loadImage(base.url), loadImage(nodeFor(ref.nodeId).url)]);
-    if (epoch !== composeEpoch || draft.reference !== ref || draft.baseId !== base.id) return;
+    const others = draft.references.filter(other => other !== ref && other.placement);
+    const [baseImg, refImg, otherPatches] = await Promise.all([
+      loadImage(base.url), loadImage(nodeFor(ref.nodeId).url),
+      Promise.all(others.map(async other => {
+        const img = await loadImage(nodeFor(other.nodeId).url);
+        const patch = element("canvas");
+        cropToCanvas(patch, img, other, 640);
+        positionPatch(patch, other.placement);
+        return patch;
+      }))
+    ]);
+    if (epoch !== composeEpoch || !draft.references.includes(ref) || draft.baseId !== base.id) return;
+    editReference = ref;
+    $("placementSource").textContent = "参考 #" + (draft.references.indexOf(ref) + 1) + " · " + nodeLabel(ref.nodeId) + " → 底稿 " + base.label;
+    $("placedReferences").replaceChildren(...otherPatches);
     $("placementBase").src = baseImg.src;
     cropToCanvas($("placementPatch"), refImg, ref, 640);
     placementAspect = (refImg.naturalWidth * ref.w / (refImg.naturalHeight * ref.h)) / (baseImg.naturalWidth / baseImg.naturalHeight);
     const w = Math.min(.32, placementAspect * .65), h = w / placementAspect;
-    editPlacement = draft.placement ? { ...draft.placement } : { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
+    editPlacement = ref.placement ? { ...ref.placement } : { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
+    $("removePlacement").disabled = !ref.placement;
     const maxPercent = Math.min(1, placementAspect) * 100;
     $("patchSize").max = maxPercent; $("patchSize").min = Math.min(4, maxPercent / 4); $("patchSize").step = "any";
     paintPatch(); openDialog($("composeDialog"));
-  } catch (error) { showError(error); }
+  } catch (error) { if (epoch === composeEpoch) showError(error); }
+}
+function positionPatch(patch, box) {
+  patch.style.left = box.x * 100 + "%";
+  patch.style.top = box.y * 100 + "%";
+  patch.style.width = box.w * 100 + "%";
+  patch.style.height = box.h * 100 + "%";
 }
 function paintPatch() {
-  const patch = $("placementPatch");
-  for (const [attr, field] of Object.entries({ left: "x", top: "y", width: "w", height: "h" })) patch.style[attr] = (editPlacement[field] * 100) + "%";
+  positionPatch($("placementPatch"), editPlacement);
   $("patchSize").value = editPlacement.w * 100;
 }
 function movePatch(x, y) {
@@ -865,14 +990,36 @@ $("patchSize").addEventListener("input", e => {
   editPlacement.h = Math.min(1, editPlacement.w / placementAspect);
   movePatch(editPlacement.x, editPlacement.y);
 });
-$("applyPlacement").addEventListener("click", () => { draft.placement = { ...editPlacement }; saveDraft(); render(); $("composeDialog").close(); });
-$("removePlacement").addEventListener("click", () => { draft.placement = null; saveDraft(); render(); $("composeDialog").close(); });
+function finishPlacement(placement) {
+  const index = draft.references.indexOf(editReference);
+  if (index !== -1) {
+    const ref = { ...editReference };
+    if (placement) ref.placement = { ...placement };
+    else delete ref.placement;
+    draft.references = draft.references.map((item, i) => i === index ? ref : item);
+    saveDraft(); render();
+  }
+  $("composeDialog").close();
+  $("refList").children[index]?.querySelector(".link-button")?.focus({ preventScroll: true });
+}
+$("applyPlacement").addEventListener("click", () => finishPlacement(editPlacement));
+$("removePlacement").addEventListener("click", () => finishPlacement(null));
 
 for (const close of document.querySelectorAll("[data-close]")) close.addEventListener("click", () => close.closest("dialog").close());
 for (const dialog of document.querySelectorAll("dialog")) dialog.addEventListener("close", () => { dialog.querySelectorAll(".inline-error").forEach(el => el.remove()); });
 $("taskDialog").addEventListener("close", () => { activeTask = null; renderBoard(); });
-$("composeDialog").addEventListener("close", () => { editDrag = null; });
-for (const el of document.querySelectorAll(".tool[data-mode]")) el.addEventListener("click", () => setMode(el.dataset.mode));
+$("composeDialog").addEventListener("close", () => { editReference = null; editDrag = null; });
+for (const el of document.querySelectorAll(".tool[data-mode]")) el.addEventListener("click", () => {
+  if (el.dataset.mode === "mark" && mode === "mark") {
+    setMode("select"); setAgentOpen(true);
+  } else if (el.dataset.mode === "sketch" && mode === "sketch") setMode("select");
+  else setMode(el.dataset.mode);
+});
+function undoStroke() {
+  if (draft.sketch) updateSketch(draft.sketch.strokes.slice(0, -1));
+}
+$("undoSketch").addEventListener("click", undoStroke);
+$("clearSketch").addEventListener("click", () => updateSketch([]));
 
 function chooseAgent(agent) {
   if (!agentList().includes(agent)) return;
@@ -967,14 +1114,42 @@ $("zoomOut").addEventListener("click", () => board.zoomBy(1 / 1.15));
 $("zoomIn").addEventListener("click", () => board.zoomBy(1.15));
 $("fit").addEventListener("click", () => board.fit());
 $("pickRef").addEventListener("click", () => {
-  setMode("mark");
-  if (window.innerWidth < 800) setAgentOpen(false);
+  if (mode === "mark") setMode("select");
+  else {
+    setMode("mark");
+    if (window.innerWidth < 1040) setAgentOpen(false);
+  }
 });
-$("clearRef").addEventListener("click", () => { draft.reference = null; draft.placement = null; saveDraft(); render(); });
-$("compose").addEventListener("click", openPlacement);
 $("create").addEventListener("click", () => createTurn("auto"));
 $("generate").addEventListener("click", () => createTurn("image"));
 $("history").addEventListener("click", () => { renderHistory(); openDialog($("historyDialog")); });
+let referenceEdit = null;
+$("editReferencePrompt").addEventListener("click", () => {
+  referenceEdit = { projectId: state.projectId, previousReferencePrompt: state.referencePrompt || "" };
+  $("referencePromptInput").value = referenceEdit.previousReferencePrompt;
+  $("referencePromptDialog").querySelector(".inline-error")?.remove();
+  openDialog($("referencePromptDialog"));
+  $("referencePromptInput").focus();
+});
+$("referencePromptDialog").addEventListener("close", () => { referenceEdit = null; });
+$("referencePromptForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const edit = referenceEdit;
+  if (!edit || $("saveReferencePrompt").disabled) return;
+  $("saveReferencePrompt").disabled = true;
+  try {
+    await post("/api/projects/reference-prompt", { ...edit, referencePrompt: $("referencePromptInput").value });
+    if (edit === referenceEdit) {
+      $("referencePromptDialog").close();
+      $("referencePromptCard").open = true;
+    }
+    await refresh();
+  } catch (error) {
+    if (edit === referenceEdit) showError(error);
+  } finally {
+    $("saveReferencePrompt").disabled = false;
+  }
+});
 $("instruction").value = draft.messages[draft.agent] || "";
 $("instruction").addEventListener("input", e => {
   draft.messages[draft.agent] = e.target.value;
@@ -999,16 +1174,20 @@ window.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     if (agentMenuOpen) { setAgentMenuOpen(false); return; }
     if (projectMenuOpen) { setProjectMenuOpen(false); return; }
-    if (mode === "mark") { setMode("select"); return; }
+    if (mode === "mark" || mode === "sketch") { setMode("select"); return; }
     if (agentOpen) { setAgentOpen(false); return; }
   }
-  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const tag = document.activeElement?.tagName;
   if (tag === "TEXTAREA" || tag === "INPUT") return;
+  if (mode === "sketch" && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
+    e.preventDefault(); undoStroke(); return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
   const key = e.key.toLowerCase();
   if (key === "v") setMode("select");
   else if (key === "h") setMode("pan");
   else if (key === "m") setMode("mark");
+  else if (key === "p") setMode("sketch");
 });
 
 window.addEventListener("resize", updatePanelInset);

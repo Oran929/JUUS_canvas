@@ -274,6 +274,43 @@ h1, h2, h3, p {
   transform: rotate(180deg);
 }
 
+.reference-prompt-card {
+  position: fixed;
+  z-index: 11;
+  top: 72px;
+  left: 18px;
+  max-width: min(264px, calc(100vw - 36px));
+  padding: 8px 12px;
+  border-radius: 12px;
+  font-size: 12px;
+}
+
+.reference-prompt-card summary {
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+#referencePromptText {
+  max-height: min(16vh, 140px);
+  overflow: auto;
+  margin: 8px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  user-select: text;
+}
+
+#referencePromptInput {
+  width: 100%;
+  padding: 12px;
+  margin-top: 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: 10px;
+  background: var(--glass-bg);
+  line-height: 1.65;
+  resize: vertical;
+}
+
 /* =========================================================
    Floating Frosted-Glass Project Switcher Popover
    ========================================================= */
@@ -676,6 +713,40 @@ body[data-agent-open="true"] .agent-summon {
   opacity: 0.85;
   white-space: nowrap;
   pointer-events: none;
+}
+
+.sketch-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 10px;
+  padding: 5px 10px;
+  pointer-events: auto;
+  font-size: 12px;
+}
+
+.sketch-row button:disabled {
+  opacity: .45;
+}
+
+.base-meta .link-button {
+  align-self: start;
+}
+
+.sketch-preview {
+  display: flex;
+  justify-content: center;
+}
+
+#sketchPreview {
+  position: relative;
+  max-width: 100%;
+}
+
+#sketchPreview img {
+  display: block;
+  max-width: 100%;
+  max-height: 62dvh;
 }
 
 .floating-dock {
@@ -1156,6 +1227,28 @@ body[data-agent-open="false"] .inspector {
   align-items: center;
 }
 
+.ref-list {
+  list-style: none;
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  max-height: min(19vh, 156px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ref-list .ref-row {
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.ref-row .ref-links {
+  margin-left: auto;
+}
+
 .base-row,
 .ref-row {
   display: flex;
@@ -1176,8 +1269,7 @@ body[data-agent-open="false"] .inspector {
   flex-shrink: 0;
 }
 
-.base-meta,
-.ref-meta {
+.base-meta {
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1599,6 +1691,11 @@ body[data-agent-open="false"] .inspector {
   touch-action: none;
 }
 
+#placedReferences canvas {
+  position: absolute;
+  pointer-events: none;
+}
+
 .slider-line {
   display: flex;
   gap: 14px;
@@ -1665,6 +1762,10 @@ body[data-agent-open="false"] .inspector {
     top: 60px;
     left: 12px;
   }
+  .reference-prompt-card {
+    top: 60px;
+    left: 12px;
+  }
   .agent-summon {
     top: 12px;
     right: 12px;
@@ -1675,8 +1776,11 @@ body[data-agent-open="false"] .inspector {
   }
   .floating-zoom {
     left: 12px;
-    bottom: 12px;
+    bottom: 72px;
     height: 38px;
+  }
+  body:has(#sketchRow:not([hidden])) .floating-zoom {
+    bottom: 108px;
   }
   .floating-dock-wrap {
     bottom: 12px;

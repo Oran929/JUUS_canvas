@@ -29,6 +29,7 @@ PAYLOAD_FILES = {
     "variant_plan.py", "index.html", "studio.js", "board.js", "ambient.js",
     "board.css", "studio.css",
 }
+CANVAS_FEATURES = {"features/sketch.py", "features/sketch_macos.js", "features/reference_sheet_macos.js"}
 BASE_VERSION = "1.1.0"
 PROCESS_ENTRY = """
 import sys
@@ -52,8 +53,10 @@ class UpdateTests(unittest.TestCase):
         self.feed = self.support / "更新源"
         self.bundled.mkdir()
         self.support.mkdir()
-        for name in PAYLOAD_FILES:
-            shutil.copyfile(ROOT / name, self.bundled / name)
+        for name in [*canvas_update.delivery_files(ROOT), "update-files.txt"]:
+            target = self.bundled / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
         (self.bundled / "VERSION").write_text(BASE_VERSION, encoding="utf-8")
         (self.bundled / "index.html").write_text(BASE_VERSION, encoding="utf-8")
 
@@ -97,7 +100,7 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertEqual(json.loads(response.read()), listener.identity)
 
-    def test_release_contains_only_core_files_and_matches_manifest(self):
+    def test_release_contains_only_core_and_listed_files_and_matches_manifest(self):
         self.assertEqual(set(canvas_update.CORE_FILES), PAYLOAD_FILES)
         self.publish("1.1.1")
         archive = self.feed / "canvas-1.1.1.zip"
@@ -106,7 +109,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "1.1.1")
         self.assertEqual(manifest["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
         with ZipFile(archive) as release:
-            self.assertCountEqual(release.namelist(), PAYLOAD_FILES)
+            self.assertCountEqual(release.namelist(), PAYLOAD_FILES | CANVAS_FEATURES)
             self.assertEqual(release.read("index.html"), b"1.1.1")
 
     def test_configured_feed_survives_disconnection_and_downgrade(self):
@@ -120,7 +123,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.selected_version(), "1.10.0")
 
     def test_listed_feature_and_public_asset_load_after_update(self):
-        listed = {"features/card.py", "assets/themes/card.css"}
+        listed = CANVAS_FEATURES | {"features/card.py", "assets/themes/card.css"}
         css = ".card { padding: 1em; }"
         server = (self.bundled / "server.py").read_text(encoding="utf-8")
         # The newer server depends on a new module, including during the import check.

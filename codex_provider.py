@@ -9,8 +9,9 @@ import tempfile
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from membership_cli import find_client, process_options, stop_process_tree, WINDOWS_ENV
+from membership_cli import find_client, process_options, publish_image, stop_process_tree, WINDOWS_ENV
 
 MAX_IMAGE_BYTES = 48 * 1024 * 1024
 TURN_TIMEOUT = 600
@@ -22,6 +23,9 @@ GUIDANCE = (
     "历史消息和附件帮助你理解产品。附件按输入顺序直接呈现。讨论时给设计建议；"
     "用户明确要求生成或修改图片时，用内置 image_gen 基于本轮附件生成一张真实新图。"
     "由画布收集本轮工具的原始产物，请勿自行复制文件、调用命令、访问网页或使用其他绘图渠道。"
+    "为了让每张图能回看实际提示词，通过 Code Mode 生图时只执行这两句："
+    "const result = await tools.image_gen__imagegen({...}); generatedImage(result); "
+    "花括号内写完整 JSON 字面量。prompt 是实际生图全文；需要的参考图参数也直接写进该对象。"
     "不用在回复中写文件路径。只有实际生成了图片才能说已经出图。"
 )
 
@@ -90,7 +94,10 @@ def available():
 
 def _arguments(binary, workdir, images, text_only=False):
     args = [binary, "--no-daemon", "-a", "never", "exec", "--ignore-user-config", "--ignore-rules",
-            "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json", "-C", str(workdir)]
+            "--skip-git-repo-check", "--sandbox", "read-only", "--json", "-C", str(workdir)]
+    # Only a turn that can generate images needs a rollout containing the raw tool call.
+    if text_only:
+        args.append("--ephemeral")
     for feature in DISABLED:
         args.extend(["--disable", feature])
     guidance = "按本轮任务整理设计要求，只返回约定的 JSON 对象。" if text_only else GUIDANCE
@@ -160,6 +167,97 @@ def _receive(proc, on_text):
     return thread_id, messages[-1] if messages else ""
 
 
+_TOOL_CALL = r'await\s+tools\.image_gen__imagegen\(\s*(?P<args>\{.*\})\s*\)'
+_IMAGE_CALLS = (
+    re.compile(r'(?:const|let)\s+(?P<var>\w+)\s*=\s*' + _TOOL_CALL
+               + r'\s*(?:;|\n)\s*generatedImage\(\s*(?P=var)\s*\)\s*;?', re.DOTALL),
+    re.compile(r'generatedImage\(\s*' + _TOOL_CALL + r'\s*\)\s*;?', re.DOTALL),
+)
+
+
+def _literal_image_prompt(item):
+    if item.get("type") != "custom_tool_call" or item.get("name") != "exec":
+        return None
+    code = item.get("input")
+    if not isinstance(code, str):
+        return None
+    code = re.sub(r'\A\s*// @exec:[^\n]*\n', '', code).strip()
+    match = next((m for pattern in _IMAGE_CALLS if (m := pattern.fullmatch(code))), None)
+    if not match:
+        return None
+    # Codex sometimes leaves ordinary JS property names unquoted. Never evaluate
+    # JS or rewrite text inside a quoted value (including a prompt containing "key:").
+    value = re.sub(r'"(?:\\.|[^"\\])*"|(?P<key>[A-Za-z_]\w*)(?=\s*:)',
+                   lambda m: json.dumps(m["key"]) if m["key"] else m[0], match["args"])
+    try:
+        prompt = json.loads(value).get("prompt")
+    except ValueError:
+        return None
+    return prompt if isinstance(prompt, str) and prompt.strip() else None
+
+
+def _rollout_prompt(rollout, filename):
+    calls, pending_cells = {}, {}
+    with rollout.open(encoding="utf-8") as stream:
+        for line in stream:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "response_item":
+                continue
+            item = event.get("payload", {})
+            if not isinstance(item, dict):
+                continue
+            call_id, kind = item.get("call_id"), item.get("type")
+            if not isinstance(call_id, str) or not call_id:
+                continue
+            if kind == "custom_tool_call":
+                prompt = _literal_image_prompt(item)
+                if prompt:
+                    calls[call_id] = prompt
+            elif kind == "function_call" and item.get("name") == "wait":
+                try:
+                    args = json.loads(item.get("arguments") or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(args, dict) and isinstance(args.get("cell_id"), str) and args["cell_id"] in pending_cells:
+                    calls[call_id] = pending_cells[args["cell_id"]]
+            elif kind in ("custom_tool_call_output", "function_call_output") and call_id in calls:
+                output = item.get("output", [])
+                if isinstance(output, str):
+                    texts = [output]
+                elif isinstance(output, list):
+                    texts = [part.get("text", "") for part in output if isinstance(part, dict)]
+                else:
+                    continue
+                for text in texts:
+                    if not isinstance(text, str):
+                        continue
+                    if filename in text:
+                        return calls[call_id]
+                    cell = re.search(r"Script running with cell ID ([^\s]+)", text)
+                    if cell:
+                        pending_cells[cell[1]] = calls[call_id]
+    return None
+
+
+def _generation_prompt(home, thread_id, started, filename):
+    # Only inspect the rollout for the fresh CLI thread that supplied this PNG.
+    days = {datetime.fromtimestamp(t, tz).strftime("%Y/%m/%d")
+            for t in (started, time.time()) for tz in (None, timezone.utc)}
+    try:
+        for day in days:
+            for path in (home / "sessions" / day).glob(f"rollout-*-{thread_id}.jsonl"):
+                if path.is_file() and path.resolve() == path:
+                    prompt = _rollout_prompt(path, filename)
+                    if prompt:
+                        return prompt
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def _copy_generation(workdir, home, thread_id, started):
     # codex exec currently reports the active UUID but omits image-generation item events.
     # The built-in tool saves exec-<UUID>.png under exactly this fresh thread's directory.
@@ -193,11 +291,8 @@ def _copy_generation(workdir, home, thread_id, started):
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
-        # Never overwrite an earlier turn's image, including a result from a concurrent writer.
-        try:
-            os.link(tmp_path, workdir / "result.png")
-        except FileExistsError:
-            raise RuntimeError("该工作目录已经有一张结果图。") from None
+        prompt = _generation_prompt(home, thread_id, started, source.name)
+        publish_image(workdir, tmp_path, ".png", prompt)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -217,6 +312,11 @@ def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
     _check_login(binary)
     args = _arguments(binary, workdir, images, text_only)
     request = prompt
+    if images and not text_only:
+        attachments = "\n".join(str((workdir / item).resolve()) for item in images)
+        request += ("\n\n本轮附件的绝对路径与展示顺序如下。编辑时通过 referenced_image_paths "
+                    "把底稿及指定的局部裁片传给 image_gen。有手绘标注图时用它作为底稿。"
+                    "按上文的编号区分来源与试摆位置。\n" + attachments)
     if want_image:
         request += "\n\n本轮已明确要求出图。请现在调用内置 image_gen 生成一张，完成后简短回复。"
     env = _environment()

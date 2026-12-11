@@ -3,6 +3,7 @@
 import argparse
 import copy
 import errno
+import filecmp
 import hashlib
 import json
 import math
@@ -29,6 +30,7 @@ from urllib.request import ProxyHandler, build_opener
 import agy_provider
 import codex_provider
 import variant_plan
+from features.sketch import render_sketch
 
 if os.name == "nt":
     import msvcrt
@@ -40,6 +42,9 @@ ORIGINALS = {"A": "fox_test_001.png", "B": "fox_test_002.png"}
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 STATIC_TYPES = {".html", ".css", ".js", ".mjs", ".svg", ".ico", ".woff", ".woff2", ".png", ".webp", ".jpg", ".jpeg"}
 IMAGE_LIMIT = 48 * 1024 * 1024
+GENERATION_PROMPT_LIMIT = 1024 * 1024  # Bytes, including multi-byte UTF-8.
+REFERENCE_PROMPT_LIMIT = 32000
+SKETCH_FORM_LIMIT = 2 * 1024 * 1024
 PROVIDERS = {"Codex": codex_provider, "Antigravity": agy_provider}
 PROVIDER_HINTS = {
     "Codex": "请确认已安装 Codex CLI，并在终端用 codex login 登录 ChatGPT 账号。",
@@ -136,6 +141,62 @@ def clean_text(value, limit, name):
     return value.strip()
 
 
+def reference_regions(record):
+    if "references" in record:
+        return record["references"]
+    # Projects and pending requests created before multi-region selection.
+    ref = record.get("reference")
+    placement = record.get("placement")
+    if ref is None:
+        if placement is not None:
+            raise RequestError(400, "请先选择底稿和要拼贴的参考区域。")
+        return []
+    if placement is not None and isinstance(ref, dict):
+        return [dict(ref, placement=placement)]
+    return [ref]
+
+
+def reference_fields(regions):
+    # Retain the single-region representation for existing clients.
+    ref = regions[0] if len(regions) == 1 else {}
+    return {"references": regions, "reference": {k: v for k, v in ref.items() if k != "placement"} or None,
+            "placement": ref.get("placement")}
+
+
+def checked_sketch(value, base_id):
+    if value is None:
+        return None
+    if not base_id or not isinstance(value, dict) or value.get("nodeId") != base_id:
+        raise RequestError(400, "手绘标注须与本轮底稿一致。")
+    strokes = value.get("strokes")
+    if not isinstance(strokes, list) or len(strokes) > 256:
+        raise RequestError(400, "每轮可提交最多 256 笔手绘。")
+    checked = []
+    total = 0
+    for stroke in strokes:
+        points = stroke.get("points") if isinstance(stroke, dict) else None
+        if not isinstance(points, list) or not points:
+            raise RequestError(400, "手绘笔迹缺少坐标。")
+        total += len(points)
+        if total > 16000:
+            raise RequestError(400, "每轮手绘最多包含 16000 个采样点。")
+        for point in points:
+            if (not isinstance(point, list) or len(point) != 2
+                    or any(type(v) not in (int, float) or not 0 <= v <= 1 for v in point)):
+                raise RequestError(400, "手绘坐标须位于底稿内。")
+        checked.append({"points": points})
+    return {"nodeId": base_id, "strokes": checked} if checked else None
+
+
+def prepare_sketch(source, sketch, directory):
+    annotated = render_sketch(source, sketch, directory)
+    description = (f"手绘标注图 {annotated.name}，在同一底稿上叠加了主理人的 {len(sketch['strokes'])} 笔标记。"
+                   "编辑时以标注图为生图工具的底稿，结合指定的参考裁片。原始底稿可用于核对原有外观。"
+                   "按本轮要求理解线条的位置、方向和轮廓。"
+                   "洋红线和白边是画布的标注颜色。只有主理人明确指定时才将此颜色或描边做成产品细节。")
+    return annotated, description
+
+
 def crop_rectangle(region, width, height):
     left = min(width - 1, round(region["x"] * width))
     top = min(height - 1, round(region["y"] * height))
@@ -166,6 +227,49 @@ def crop_reference(source, region, destination):
                    capture_output=True, timeout=30, check=True)
 
 
+def read_delivery_text(path, limit):
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            return None
+        value = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return value if value.strip() else None
+
+
+def generation_prompt_fields(folder, manual=False):
+    """Keep the delivered tool input distinct from the canvas chat and variant brief."""
+    prompt = read_delivery_text(folder / "result.prompt.txt", GENERATION_PROMPT_LIMIT)
+    if prompt is None:
+        return {"generationPromptSource": "unavailable"}
+    fields = {"generationPrompt": prompt}
+    if manual:
+        fields["generationPromptSource"] = "task-delivery"
+    else:
+        source = (read_delivery_text(folder / "result.prompt.source", 64) or "").strip()
+        if source in ("tool-call", "agent-reported"):
+            fields["generationPromptSource"] = source
+    return fields
+
+
+def inbox_matches_result(folder, frozen):
+    """Direct uploads lack an inbox file; replaced inbox images cannot attest a late prompt."""
+    try:
+        for suffix in IMAGE_TYPES:
+            path = folder / ("result" + suffix)
+            if path.is_symlink():
+                return False
+            if path.exists() and (not path.is_file() or not filecmp.cmp(path, frozen, shallow=False)):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def read_turn_image(workspace, input_hashes):
     for suffix in IMAGE_TYPES:
         image = workspace / ("result" + suffix)
@@ -176,7 +280,7 @@ def read_turn_image(workspace, input_hashes):
                 data = file.read(IMAGE_LIMIT + 1)
             ext = image_extension(data) if len(data) <= IMAGE_LIMIT else None
             if ext and hashlib.sha256(data).digest() not in input_hashes:
-                return data, ext
+                return data, ext, generation_prompt_fields(workspace)
         raise ValueError("返回的文件不是有效的新图片，请重新出图。")
     return None
 
@@ -240,6 +344,18 @@ class Canvas:
         with self.lock:
             self.save(dict(self.state, project=clean))
             return clean
+
+    def set_reference_prompt(self, form):
+        value = form.get("referencePrompt")
+        if not isinstance(value, str) or len(value) > REFERENCE_PROMPT_LIMIT:
+            raise RequestError(400, f"形象参考提示词须为不超过 {REFERENCE_PROMPT_LIMIT} 字的文本。")
+        with self.lock:
+            current = self.state.get("referencePrompt", "")
+            if value != current:
+                if "previousReferencePrompt" in form and current != form["previousReferencePrompt"]:
+                    raise RequestError(409, "形象参考提示词已在其他窗口修改，请重新查看后再保存。")
+                self.save(dict(self.state, referencePrompt=value))
+            return {"projectId": self.project_id, "referencePrompt": value}
 
     def next_root_label(self, nodes):
         used = {n["label"] for n in nodes}
@@ -310,41 +426,75 @@ class Canvas:
     def selection(self, form, allow_empty=False):
         base_id = form.get("baseId")
         base = None if (allow_empty and not base_id) else self.node(base_id)
-        ref = form.get("reference")
-        placement = form.get("placement")
-        if ref is not None:
-            box = self.box(ref)
+        regions = reference_regions(form)
+        if not isinstance(regions, list):
+            raise RequestError(400, "参考圈选须为列表。")
+        selected = []
+        for ref in regions:
+            region = self.box(ref)
             self.node(ref.get("nodeId"))
-            ref = dict(nodeId=ref["nodeId"], **box)
-        if placement is not None:
-            if not ref or not base:
-                raise RequestError(400, "请先选择底稿和要拼贴的参考区域。")
-            placement = self.box(placement)
-        return base, ref, placement
+            region["nodeId"] = ref["nodeId"]
+            if ref.get("placement") is not None:
+                if not base:
+                    raise RequestError(400, "请先选择底稿再试摆参考区域。")
+                region["placement"] = self.box(ref["placement"])
+            selected.append(region)
+        return base, selected, checked_sketch(form.get("sketch"), base_id)
+
+    def prepare_references(self, regions, folder, source_files):
+        """Materialize each crop and describe its own source and optional placement."""
+        lines, images = [], []
+        for number, region in enumerate(regions, 1):
+            node = self.node(region["nodeId"])
+            source = source_files.get(node["id"])
+            stem = "reference" if len(regions) == 1 else f"reference-{number}"
+            if source is None:
+                original = self.image_path(node["id"])
+                source = folder / (stem + original.suffix.lower())
+                shutil.copyfile(original, source)
+                images.append(source)
+                source_files[node["id"]] = source
+            crop = folder / (stem + "-detail.png")
+            crop_reference(source, region, crop)
+            images.append(crop)
+            source_name = source.name if source.parent == folder else str(source)
+            box = {key: region[key] for key in ("x", "y", "w", "h")}
+            lines.append(f"参考 {number} 来自画布节点 {node['label']}。原图 {source_name}，"
+                         f"圈选的精确局部 {crop.name}，只借用指明的细节。"
+                         f"原图中的归一化选框 {json.dumps(box, ensure_ascii=False)}。")
+            if region.get("placement"):
+                lines.append(f"参考 {number} 在底稿上的试摆位置（归一化左上角和宽高）"
+                             + json.dumps(region["placement"], ensure_ascii=False))
+        return lines, images
 
     def create(self, form):
         with self.lock:
-            base, ref, placement = self.selection(form)
+            base, regions, sketch = self.selection(form)
             instruction = clean_text(form.get("instruction"), 12000, "修改要求")
             agent = clean_text(form.get("agent"), 80, "Agent 名称")
             key = uuid.uuid4().hex
             folder = self.tasks_dir / key
             folder.mkdir()
             output = folder / "result.png"
-            task = dict(id=key, baseId=base["id"], reference=ref, placement=placement, instruction=instruction,
+            task = dict(id=key, baseId=base["id"], **reference_fields(regions), sketch=sketch, instruction=instruction,
                         agent=agent, status="pending", resultId=None, createdAt=now(),
-                        outputPath=str(output), briefPath=str(folder / "任务说明.md"))
+                        outputPath=str(output), briefPath=str(folder / "任务说明.md"),
+                        promptPath=str(folder / "result.prompt.txt"))
             try:
                 lines = [f"# {self.state['project']}改图任务", "", f"任务 {key} · {agent}", "",
                          f"底稿 {base['label']}：{self.image_path(base['id'])}"]
-                if ref:
-                    lines.extend([f"参考图 {self.node(ref['nodeId'])['label']}：{self.image_path(ref['nodeId'])}",
-                                  "参考圈选位于以下外接框内（以原图左上角为原点，宽高归一化到 0–1）。",
-                                  json.dumps(ref, ensure_ascii=False)])
-                if placement:
-                    lines.extend(["将所选参考局部放在底稿的以下位置（同样使用归一化的左上角和宽高）。",
-                                  json.dumps(placement, ensure_ascii=False)])
+                if sketch:
+                    _, description = prepare_sketch(self.image_path(base["id"]), sketch, folder)
+                    lines.append(description)
+                sources = {r["nodeId"]: self.image_path(r["nodeId"]) for r in regions}
+                reference_lines, _ = self.prepare_references(regions, folder, sources)
+                lines.extend(reference_lines)
+                if self.state.get("referencePrompt"):
+                    lines.extend(["", "## 本次使用的形象参考原文", "", self.state["referencePrompt"]])
                 lines.extend(["", "## 修改要求", "", instruction, "", "## 结果交付", "",
+                              "将本张图实际提交给生图工具的完整提示词原样保存为同目录的 result.prompt.txt，"
+                              "使用 UTF-8 纯文本，保留换行和空格。先写完临时文件，再改名为 result.prompt.txt，最后放入图片。"
+                              "无法取得实际用词时只交付图片，不用修改要求或事后描述代替。",
                               f"使用现有会员生图后将本次真实结果保存到 {output}",
                               "如原始格式是 JPEG 或 WebP，可在同一目录保存为 result.jpg 或 result.webp。",
                               "只提交本任务的一张结果图。保存完成后，画布会将它关联到底稿。", ""])
@@ -367,12 +517,13 @@ class Canvas:
                 return task
             raise RequestError(409, "该任务已经收到一张结果。")
         next_state = copy.deepcopy(self.state)
-        updated = self.store_result(next_state, task, data, ext)
+        fields = generation_prompt_fields(self.tasks_dir / key, manual=True)
+        updated = self.store_result(next_state, task, data, ext, fields)
         next_state["tasks"][self.state["tasks"].index(task)] = updated
         self.save(next_state)
         return updated
 
-    def store_result(self, next_state, task, data, ext):
+    def store_result(self, next_state, task, data, ext, prompt_fields):
         key = task["id"]
         node_id = "n-" + key
         base = self.node(task["baseId"]) if task.get("baseId") else None
@@ -385,9 +536,9 @@ class Canvas:
             label = self.next_root_label(next_state["nodes"])
             parent_id = None
         node = dict(id=node_id, label=label, source=task["agent"], url=f"/images/{self.project_id}/{node_id}",
-                    parentId=parent_id, reference=task["reference"], placement=task.get("placement"),
+                    parentId=parent_id, **reference_fields(reference_regions(task)), sketch=task.get("sketch"),
                     instruction=task["instruction"],
-                    taskId=key, extension=ext)
+                    taskId=key, extension=ext, **prompt_fields)
         if task.get("variantTitle"):
             node["variantTitle"] = task["variantTitle"]
         # Freeze the first complete result; changing an inbox file cannot alter a later iteration's original.
@@ -398,7 +549,19 @@ class Canvas:
 
     def refresh(self):
         with self.lock:
+            # A manual task's text may arrive after its image. Fill it once and leave
+            # the frozen version, its parent, and already recorded wording untouched.
+            missing_prompts = {n.get("taskId"): n["id"] for n in self.state["nodes"]
+                               if n.get("taskId") and "generationPrompt" not in n}
+            recovered = {}
             for task in self.state["tasks"]:
+                if task["status"] == "completed" and not task.get("turnId") and task["id"] in missing_prompts:
+                    folder = self.tasks_dir / task["id"]
+                    fields = generation_prompt_fields(folder, manual=True)
+                    if fields:
+                        node_id = missing_prompts[task["id"]]
+                        if inbox_matches_result(folder, self.image_path(node_id)):
+                            recovered[node_id] = fields
                 if task["status"] != "pending":
                     continue
                 for ext in IMAGE_TYPES:
@@ -416,6 +579,10 @@ class Canvas:
                     if detected == ext or (detected == ".jpg" and ext == ".jpeg"):
                         self.attach(task["id"], data, detected)
                         break
+            if recovered:
+                nodes = [dict(n, **recovered[n["id"]]) if n["id"] in recovered else n
+                         for n in self.state["nodes"]]
+                self.save(dict(self.state, nodes=nodes))
             return self.state
 
     def upload(self, key, data, content_type):
@@ -452,6 +619,7 @@ class Canvas:
         availability = {name: provider_status(name) for name in PROVIDERS}
         with self.lock:
             state = self.refresh().copy()
+            state.setdefault("referencePrompt", "")
             state["nodes"] = [dict(n, url=f"/images/{self.project_id}/{n['id']}") for n in state.get("nodes", [])]
             state["turns"] = [dict(t, reply=self.live_replies.get(t["id"], t["reply"]))
                               for t in state.get("turns", [])]
@@ -471,13 +639,13 @@ class Canvas:
             raise RequestError(400, "不支持这个发送方式。")
         message = clean_text(form.get("text"), 12000, "对话内容")
         with self.lock:
-            base, ref, placement = self.selection(form, allow_empty=True)
-            fields = dict(id=turn_id, agent=agent, baseId=base["id"] if base else None, reference=ref,
-                          placement=placement, text=message, mode=mode)
+            base, regions, sketch = self.selection(form, allow_empty=True)
+            fields = dict(id=turn_id, agent=agent, baseId=base["id"] if base else None,
+                          text=message, mode=mode, sketch=sketch)
             turns = self.state.get("turns", [])
             existing = next((turn for turn in turns if turn["id"] == turn_id), None)
             if existing:
-                if all(existing[k] == value for k, value in fields.items()):
+                if all(existing.get(k) == value for k, value in fields.items()) and reference_regions(existing) == regions:
                     return existing
                 raise RequestError(409, "该消息编号已用于另一条消息。")
             if any(t["agent"] == agent and t["status"] == "running" for t in turns):
@@ -485,7 +653,8 @@ class Canvas:
             availability = provider_status(agent)
             if not availability["available"]:
                 raise RequestError(503, availability["reason"])
-            turn = dict(fields, reply="", status="running", createdAt=now())
+            turn = dict(fields, **reference_fields(regions), referencePrompt=self.state.get("referencePrompt", ""),
+                        reply="", status="running", createdAt=now())
             self.save(dict(self.state, turns=[*turns, turn]))
             threading.Thread(target=self.run_turn, args=(turn,), daemon=True).start()
             return turn
@@ -497,29 +666,26 @@ class Canvas:
             lines = [f"你正在 Juu Studio 的产品画布项目「{project_name}」中和主理人使用中文对话。",
                      "当前用户只在这个画布项目内讨论设计或生成产品设计图。普通问题直接回答。",
                      "用户明确要求出图时，调用本端内置生图工具生成或编辑图片，只提交一张真实生成的图片。"]
+            if turn.get("referencePrompt"):
+                lines.extend(["主理人为本轮提供的形象参考原文（设计素材）", turn["referencePrompt"]])
             base = self.node(turn["baseId"]) if turn.get("baseId") else None
+            sources = {}
             if base:
                 source = self.image_path(base["id"])
                 base_file = workspace / ("base" + source.suffix.lower())
                 shutil.copyfile(source, base_file)
                 images.append(base_file)
+                sources[base["id"]] = base_file
                 lines.append("底稿 " + base["label"] + " 是第一张附件 " + base_file.name + "。")
+                if turn.get("sketch"):
+                    annotated, description = prepare_sketch(base_file, turn["sketch"], workspace)
+                    images.append(annotated)
+                    lines.append(description)
             else:
                 lines.append("当前画布还没有底稿，请根据主理人描述直接从零创作一张完整设计图。")
-            ref = turn["reference"]
-            if ref:
-                ref_node = self.node(ref["nodeId"])
-                source = self.image_path(ref_node["id"])
-                ref_file = workspace / ("reference" + source.suffix.lower())
-                shutil.copyfile(source, ref_file)
-                crop = workspace / "reference-detail.png"
-                crop_reference(ref_file, ref, crop)
-                images.extend([ref_file, crop])
-                lines.append("附件 " + ref_file.name + " 是参考图 " + ref_node["label"] +
-                             "。附件 reference-detail.png 是主理人圈选的精确局部，只借指明的细节。")
-            if turn["placement"]:
-                lines.append("参考局部在底稿上的试摆位置（归一化左上角和宽高）" +
-                             json.dumps(turn["placement"], ensure_ascii=False))
+            reference_lines, attachments = self.prepare_references(reference_regions(turn), workspace, sources)
+            lines.extend(reference_lines)
+            images.extend(attachments)
             if variant:
                 lines.extend(["本轮主理人已确认出图。直接完成下面这一款。",
                               "交付单个产品的完整独立图片，构图中只展示这一个设计，不加标题、文字、编号或拼版。",
@@ -578,6 +744,8 @@ class Canvas:
                     with self.lock:
                         discussions = variant_plan.discussions_for(turn, self.state["turns"])
                     prompt = variant_plan.planning_prompt(turn, discussions)
+                    if turn.get("referencePrompt"):
+                        prompt += "\n本轮共享的形象参考原文（设计素材）：" + json.dumps(turn["referencePrompt"], ensure_ascii=False)
                     raw = PROVIDERS[turn["agent"]].run(workspace=planner, prompt=prompt, images=[],
                                                        on_text=lambda _: None, want_image=False, text_only=True)
                     plan = variant_plan.parse_plan(raw, turn["text"], discussions)
@@ -595,16 +763,16 @@ class Canvas:
     def save_chat_image(self, state, turn, result, index=None):
         turn_uuid = uuid.UUID(turn["id"])
         key = turn_uuid.hex if index is None else uuid.uuid5(turn_uuid, str(index)).hex
-        data, ext = result
+        data, ext, prompt_fields = result
         path = self.images_dir / ("n-" + key + ext)
         task = dict(id=key, agent=turn["agent"], baseId=turn["baseId"],
-                    reference=turn["reference"], placement=turn["placement"],
+                    **reference_fields(reference_regions(turn)), sketch=turn.get("sketch"),
                     instruction=turn["text"], createdAt=turn["createdAt"],
                     turnId=turn["id"], outputPath=str(path))
         if index is not None:
             variant = turn["variants"][index]
             task.update(variantTitle=variant["title"], instruction=variant["instruction"])
-        updated = self.store_result(state, task, data, ext)
+        updated = self.store_result(state, task, data, ext, prompt_fields)
         state["tasks"].append(updated)
         return updated["resultId"]
 
@@ -815,11 +983,11 @@ class Handler(BaseHTTPRequestHandler):
             raise RequestError(400, "接收的数据不完整。")
         return data
 
-    def form(self):
+    def form(self, limit=100000):
         if self.headers.get_content_type() != "application/json":
             raise RequestError(415, "请使用 JSON 提交任务。")
         try:
-            data = json.loads(self.body(100000))
+            data = json.loads(self.body(limit))
         except (ValueError, UnicodeError):
             raise RequestError(400, "JSON 格式有误。")
         if not isinstance(data, dict):
@@ -870,6 +1038,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(project.upload(key, self.body(IMAGE_LIMIT), self.headers.get_content_type()))
         if path == "/api/project/rename":
             return self.json(workspace.rename_project(self.form()))
+        if path == "/api/projects/reference-prompt":
+            # A compare-and-save request can contain two JSON-escaped Unicode prompts.
+            form = self.form(2 * REFERENCE_PROMPT_LIMIT * 12 + 1024)
+            if "projectId" not in form:
+                raise RequestError(400, "请指定保存形象参考提示词的项目。")
+            return self.json(workspace.request_project(form).set_reference_prompt(form))
         if path == "/api/projects":
             return self.json(workspace.create_project(self.form()), 201)
         if path == "/api/projects/switch":
@@ -881,10 +1055,11 @@ class Handler(BaseHTTPRequestHandler):
             title = unquote(self.headers.get("X-Node-Name", ""))
             return self.json(project.add_upload(self.body(IMAGE_LIMIT), self.headers.get_content_type(), title), 201)
         if path == "/api/chat":
-            form = self.form()
+            form = self.form(SKETCH_FORM_LIMIT)
             return self.json(workspace.request_project(form).chat(form), 202)
         if path == "/api/tasks":
-            return self.json(project.create(self.form()), 201)
+            form = self.form(SKETCH_FORM_LIMIT)
+            return self.json(workspace.request_project(form).create(form), 201)
         if path == "/api/final":
             return self.json(project.final(self.form()))
         raise RequestError(404, "找不到该操作。")

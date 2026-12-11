@@ -39,6 +39,7 @@
    Translucent Frosted-Glass Canvas Cards
    ========================================================= */
 .sb-node,
+.sb-prompt,
 .sb-task {
   box-sizing: border-box;
   position: absolute;
@@ -65,6 +66,57 @@
 
 .sb-node:hover {
   border-color: rgba(255, 255, 255, 0.24);
+}
+
+.sb-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  cursor: default;
+}
+
+.sb-prompt::before {
+  content: "";
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  height: 14px;
+  border-left: 1px dashed var(--sb-muted);
+}
+
+.sb-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sb-prompt-head .sb-control {
+  color: var(--sb-ice-bright);
+}
+
+.sb-prompt-text {
+  flex: 1;
+  min-height: 0;
+  display: block;
+  width: 100%;
+  resize: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+  padding: 7px 8px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 7px;
+  background: rgba(0, 0, 0, 0.18);
+  color: var(--sb-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
 }
 
 /* Active / Selected Base Node: Glacial Ice-Blue Halo + Corner Handles */
@@ -250,6 +302,18 @@
   pointer-events: none;
 }
 
+.sb-sketch {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.studio-board[data-mode="sketch"] .sb-node.is-base .sb-frame {
+  cursor: crosshair;
+}
+
 .sb-error {
   position: absolute;
   inset: 0;
@@ -289,6 +353,18 @@
 
 .sb-selection.is-draft {
   border-style: dashed;
+}
+
+.sb-selection-number {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 1px 4px;
+  border-radius: 4px;
+  color: #11212b;
+  background: var(--sb-ice);
+  white-space: nowrap;
+  font: 600 11px/1.35 var(--mono, monospace);
 }
 
 /* Card Bottom Action Bar */
