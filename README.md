@@ -1,0 +1,64 @@
+# Juu Studio Canvas
+
+Juu Studio Canvas 是运行在自己电脑上的设计画布。把原稿和生成图放进同一个项目，选定底稿与参考区域，再用本机已登录的 Codex 或 Antigravity 继续创作。图片、任务和对话保存在本机。
+
+## 下载与安装
+
+| 系统 | 安装包 | 打开方式 |
+| --- | --- | --- |
+| macOS（Apple Silicon、Intel） | [下载 Mac 版](https://github.com/Oran929/JUUS_canvas/releases/latest/download/Juu-Studio-Canvas-macOS.zip) | 解压，把 `Juu Studio Canvas.app` 拖入「应用程序」，双击打开。 |
+| Windows x64 | [下载 Windows 版](https://github.com/Oran929/JUUS_canvas/releases/latest/download/Juu-Studio-Canvas-Windows.zip) | 完整解压后双击 `Install.cmd`。以后从开始菜单打开「Juu Studio Canvas」。 |
+
+安装版会在浏览器里打开本机画布。要使用 AI 功能，在同一台电脑安装并登录对应的 AI 客户端。查看版本说明或下载旧版可到[发布页](https://github.com/Oran929/JUUS_canvas/releases)。
+
+## 自动更新
+
+从 GitHub 下载的 1.2.0 及后续版本内置工作室仓库地址。每次完整启动时，画布通过 HTTPS 查询 GitHub 标记为 Latest 的正式版本，检查版本号和 GitHub 记录的更新包 SHA-256，校验通过后在本机启用。GitHub 暂时无法访问时，已安装的画布和已缓存的更新仍可使用。退出画布应用或服务，再重新打开，就会检查新版本。
+
+已有 1.0 或 1.1.0 的用户需要先安装一次本页提供的新版。曾手动配置本地更新目录的电脑会继续优先使用该目录。如需切换到 GitHub，退出画布，把应用数据目录里的 `update-source.txt` 重命名为 `update-source.local.txt`，再重新打开。工程和 AI 登录与程序更新分开保存。
+
+| 系统 | 应用数据目录 |
+| --- | --- |
+| macOS | `~/Library/Application Support/Juu Studio Canvas/` |
+| Windows | `%LOCALAPPDATA%\Juu Studio Canvas\` |
+
+## 发布新功能
+
+1. 修改并测试画布功能，把根目录 `VERSION` 更新为新的三段版本号，例如 `1.2.1`。在项目根目录运行 `python3 -m unittest discover -s tests -v`。
+2. 提交更改、推送到工作室仓库，给这个提交打对应标签，例如 `git tag v1.2.1`，然后执行 `git push origin v1.2.1`。
+3. 发布工作流在 macOS 和 Windows 上打包并验证。成功后，GitHub Release 会同时提供两个安装包和一个更新包。同事继续用原来的下载链接或已安装的画布。
+
+常规的 Python、HTML、JS、CSS 改动通过更新包分发。新模块与资源可放在 `features/` 或 `assets/` 下，并在根目录 `update-files.txt` 中逐行列出附加文件的相对路径。启动器本身、Python 运行时和系统依赖的更新需要重新安装完整包。
+
+### 在发布前本地试用
+
+可以在应用数据目录中创建 UTF-8 文本文件 `update-source.txt`，单独一行填写本机或已挂载共享文件夹的绝对路径。此目录应由维护者写入，其他使用者只读。在项目根目录执行以下示例命令，可将更新发布到本地；每次发布不同内容请递增版本号。
+
+```sh
+python3 distribution/publish_update.py --version 1.2.1 --output dist/updates
+```
+
+把 `update-source.txt` 指向上述 `dist/updates` 的绝对路径即可在启动时试用。移走该配置后会重新检查 GitHub。启动器会继续使用已校验的较高版本，本地测试建议使用独立的临时应用数据目录。
+
+## 从源码运行
+
+在本目录执行下面的命令，可另开一个用于开发的空白画布。默认地址是 `http://127.0.0.1:8766/`，项目保存在本目录的 `工程数据/`。已有工程会继续从该目录读取。
+
+```sh
+python3 server.py --open --blank
+```
+
+在 Windows 上可以用 `py -3` 代替 `python3`。从源码使用 Windows 版的参考图裁剪功能需要 Pillow，可运行 `py -3 -m pip install Pillow` 安装。终端按 Ctrl+C 结束服务。
+
+## 构建安装包
+
+在项目根目录执行对应命令，安装包输出到 `dist/downloads/`。参数 `--github-repo` 会把官方发布地址写进安装包。
+
+| 目标 | 命令 | 构建环境 |
+| --- | --- | --- |
+| macOS | `python3 distribution/build_macos.py --github-repo Oran929/JUUS_canvas` | 在 macOS 上安装 Xcode 命令行工具。脚本优先使用本机已缓存的双架构 Python 运行时，缺少时用 uv 下载。 |
+| Windows x64 | `python3 distribution/build_windows.py --github-repo Oran929/JUUS_canvas` | 可在 macOS 或 Windows 上打包。脚本下载并校验 Windows 嵌入式 Python 和 Pillow。 |
+
+使用已下载的依赖进行离线打包时，Mac 脚本接受 `--arm64` 和 `--x86-64` 两个运行时目录，Windows 脚本接受 `--python-zip` 和 `--pillow-wheel` 两个文件。重新打包会替换输出目录里的同名 ZIP。
+
+两个打包脚本也接受 `--runtime-package`，可从该平台原版 1.0 安装 ZIP 中复用已校验的运行时。构建时填入 1.0 安装包的路径。

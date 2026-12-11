@@ -1,0 +1,1021 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const shortcutModifier = /Mac/i.test(navigator.platform) ? "⌘" : "Ctrl+";
+$("agentShortcut").textContent = shortcutModifier + "K";
+$("create").title = "发送给当前助手 (" + shortcutModifier + "Enter)";
+$("instruction").placeholder = "描述想法或修改方向，" + shortcutModifier + "Enter 发送…";
+const names = { A: "安坐狐狸", B: "眯眼狐狸" };
+const originalFiles = { A: "fox_test_001.png", B: "fox_test_002.png" };
+const statusNames = { pending: "等待出图", completed: "已回填", cancelled: "已取消" };
+const defaultAgents = ["Codex", "Antigravity"];
+const draftPrefix = "juu:fox-canvas:chat:3:";
+const migratedKey = "juu:fox-canvas:chat:legacy-owner";
+const panelKey = "juu:fox-canvas:agent-open:1";
+const projectDrafts = new Map();
+const emptyDraft = projectId => ({ projectId, baseId: null, reference: null, placement: null, agent: "Codex", messages: {}, outbox: {} });
+let draft = emptyDraft(null);
+const sendKey = (agent, projectId = draft.projectId) => projectId + "/" + agent;
+
+function readStored(key) {
+  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
+}
+
+function legacyDraft(snapshot) {
+  if (readStored(migratedKey)) return null;
+  const old = readStored("juu:fox-canvas:chat:2") || readStored("juu:fox-canvas:draft:1");
+  if (!old) return null;
+  const singleProject = snapshot.projects.length === 1;
+  const hasNode = id => !!id && snapshot.nodes.some(n => n.id === id);
+  // Old drafts had no project ID. Recover their selection only in its owning project.
+  if (!(singleProject || hasNode(old.baseId) || (!old.baseId && snapshot.projectId === "default"))) return null;
+  const agent = old.agent || "Codex";
+  const messages = { ...old.messages };
+  const outbox = {};
+  if (old.instruction && !messages[agent]) messages[agent] = old.instruction;
+  for (const [name, message] of Object.entries(old.outbox || {})) {
+    if (singleProject || hasNode(message.baseId) || snapshot.turns.some(t => t.id === message.id)) {
+      outbox[name] = { ...message, projectId: snapshot.projectId };
+    } else if (!messages[name]) {
+      // Keep unassigned legacy text editable without replaying it in a different project.
+      messages[name] = message.text;
+    }
+  }
+  return { ...emptyDraft(snapshot.projectId), agent, baseId: old.baseId, reference: old.reference,
+    placement: old.placement, messages, outbox };
+}
+
+function activateDraft(snapshot) {
+  const projectId = snapshot.projectId;
+  if (draft.projectId === projectId) return;
+  const previous = draft;
+  let next = projectDrafts.get(projectId);
+  if (!next) {
+    const saved = readStored(draftPrefix + projectId);
+    const migrated = saved ? null : legacyDraft(snapshot);
+    next = { ...emptyDraft(projectId), ...(saved || migrated), projectId };
+    projectDrafts.set(projectId, next);
+    if (migrated && saveDraft(next)) {
+      try { localStorage.setItem(migratedKey, JSON.stringify(projectId)); } catch {}
+    }
+  }
+  // Input entered before the very first snapshot belongs to the first opened project.
+  if (!previous.projectId && Object.keys(previous.messages).length) {
+    Object.assign(next.messages, previous.messages);
+    next.agent = previous.agent;
+    saveDraft(next);
+  }
+  draft = next;
+  $("instruction").value = draft.messages[draft.agent] || "";
+}
+
+// Floating right-side Agent popup open/collapsed state
+let agentOpen = window.innerWidth >= 1040;
+try {
+  const savedPanel = localStorage.getItem(panelKey);
+  if (savedPanel === "true" || savedPanel === "false") {
+    agentOpen = savedPanel === "true";
+  }
+} catch {}
+
+const sending = new Set();
+const sendErrors = {};
+let state = { projectId: "default", project: "正在打开…", projects: [], nodes: [], tasks: [], finalId: null, turns: [], providers: {} };
+let mode = "select", activeTask = null, online = false;
+let renamingProject = false, projectMenuOpen = false, agentMenuOpen = false;
+let logSignature = "", logAgent = null;
+let requestedCompare = new URLSearchParams(location.hash.slice(1)).get("compare");
+let signature = "", readCounter = 0, renderedCounter = 0, toastTimer;
+let editPlacement = null, placementAspect = 1, editDrag = null, composeEpoch = 0;
+const imageCache = new Map();
+const nodeFor = (id) => state.nodes.find(item => item.id === id);
+const taskFor = (id) => state.tasks.find(item => item.id === id);
+const directionTitles = new Map();
+const isDefaultOriginal = node => node && node.source === "原稿" && !node.parentId && !!names[node.id];
+const nameFor = node => node.variantTitle || directionTitles.get(node.id) || (isDefaultOriginal(node) ? names[node.id] : "") || node.source || "改图版本";
+const nodeLabel = id => id ? (nodeFor(id)?.label || "—") : "无底稿";
+const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
+
+// Initialize pure-black ambient dithered marine-creature canvas
+const abyss = window.AmbientAbyss && $("ambientCanvas") ? new window.AmbientAbyss($("ambientCanvas")) : null;
+
+function saveDraft(owner = draft) {
+  if (!owner.projectId) return false;
+  try { localStorage.setItem(draftPrefix + owner.projectId, JSON.stringify(owner)); return true; }
+  catch { return false; }
+}
+function element(tag, text, className) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  if (className) item.className = className;
+  return item;
+}
+function button(text, className, callback) {
+  const item = element("button", text, className);
+  item.type = "button";
+  item.addEventListener("click", callback);
+  return item;
+}
+function notify(message) {
+  clearTimeout(toastTimer);
+  $("notice").textContent = message;
+  $("notice").classList.add("show");
+  toastTimer = setTimeout(() => $("notice").classList.remove("show"), 3200);
+}
+function openDialog(dialog) {
+  if (!dialog.open) dialog.showModal();
+}
+function showError(error) {
+  const current = [...document.querySelectorAll("dialog[open]")].pop();
+  if (!current) return notify(error.message);
+  let message = current.querySelector(".inline-error");
+  if (!message) {
+    message = element("p", "", "inline-error");
+    message.setAttribute("role", "alert");
+    current.querySelector(".dialog-inner").append(message);
+  }
+  message.textContent = error.message;
+}
+async function request(path, options = {}) {
+  const response = await fetch(path, { cache: "no-store", ...options });
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error("本地服务没有返回可读的结果，请检查连接。"); }
+  if (!response.ok) {
+    const error = new Error(data.error || "本地服务未能完成这项操作。");
+    error.httpStatus = response.status;
+    throw error;
+  }
+  return data;
+}
+const post = (path, payload) => request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+
+function updatePanelInset() {
+  const inset = agentOpen && window.innerWidth >= 1040 ? 416 : 0;
+  board?.setViewportInset(inset);
+}
+
+function agentList() {
+  const keys = Object.keys(state.providers || {});
+  const merged = [...defaultAgents];
+  for (const k of keys) {
+    if (!merged.includes(k)) merged.push(k);
+  }
+  return merged;
+}
+
+function agentStatusFor(agent) {
+  const running = state.turns.some(t => t.agent === agent && t.status === "running") || sending.has(sendKey(agent));
+  if (running) return { code: "running", label: "处理中" };
+  if (online && state.providers?.[agent]?.available) return { code: "ready", label: "就绪" };
+  return { code: "offline", label: online ? "未接通" : "离线" };
+}
+
+function renderAgentMenu() {
+  const list = agentList();
+  if (!list.includes(draft.agent)) draft.agent = list[0];
+  if ($("currentAgentName")) $("currentAgentName").textContent = draft.agent;
+  if ($("agentStatusDot")) $("agentStatusDot").dataset.status = agentStatusFor(draft.agent).code;
+  const menu = $("agentMenu");
+  if (!menu) return;
+  menu.replaceChildren();
+  for (const name of list) {
+    const active = draft.agent === name;
+    const status = agentStatusFor(name);
+    const opt = document.createElement("button");
+    opt.type = "button";
+    opt.className = "agent-option" + (active ? " is-active" : "");
+    opt.setAttribute("role", "menuitemradio");
+    opt.setAttribute("aria-checked", String(active));
+    const check = element("span", undefined, "agent-option-check");
+    if (active) check.innerHTML = '<svg aria-hidden="true"><use href="#i-check"/></svg>';
+    const title = element("span", name, "agent-option-name");
+    const badge = element("span", status.label, "agent-option-state" + (status.code === "ready" ? " is-ready" : status.code === "running" ? " is-running" : ""));
+    opt.append(check, title, badge);
+    opt.addEventListener("click", () => {
+      setAgentMenuOpen(false);
+      chooseAgent(name);
+    });
+    menu.append(opt);
+  }
+}
+
+function setAgentMenuOpen(open) {
+  agentMenuOpen = !!open;
+  if ($("agentMenu")) $("agentMenu").hidden = !agentMenuOpen;
+  if ($("agentSelectBtn")) $("agentSelectBtn").setAttribute("aria-expanded", String(agentMenuOpen));
+  if (agentMenuOpen) renderAgentMenu();
+}
+
+function setAgentOpen(open, { focusInput = false } = {}) {
+  agentOpen = !!open;
+  if (!agentOpen) setAgentMenuOpen(false);
+  document.body.dataset.agentOpen = String(agentOpen);
+  $("agentToggle").setAttribute("aria-expanded", String(agentOpen));
+  try { localStorage.setItem(panelKey, String(agentOpen)); } catch {}
+  updatePanelInset();
+  if (agentOpen && focusInput) {
+    setTimeout(() => $("instruction").focus(), 90);
+  }
+}
+
+function connection(connected) {
+  const status = connected ? "online" : "error";
+  if ($("connection").dataset.state === status) return;
+  online = connected;
+  const label = online ? "本地工程已连接" : "本地服务未连接";
+  $("connection").dataset.state = status;
+  $("connection").title = label;
+  $("connection").lastElementChild.textContent = label;
+  render();
+}
+
+function updateCreate() {
+  const agent = draft.agent;
+  const provider = state.providers?.[agent];
+  const running = state.turns.some(t => t.agent === agent && t.status === "running");
+  const anyRunning = state.turns.some(t => t.status === "running") || agentList().some(name => sending.has(sendKey(name)));
+  document.body.dataset.agentBusy = String(anyRunning);
+  const available = online && provider?.available === true;
+  const disabled = !available || !draft.messages[agent]?.trim()
+    || sending.has(sendKey(agent)) || running || !!draft.outbox[agent];
+  $("create").disabled = disabled;
+  $("generate").disabled = disabled;
+  let hint = "";
+  if (!online) hint = "本地服务未连接，输入会保留在这台设备。";
+  else if (!available) hint = provider?.reason || (agent + " 尚未接通，可以先写下草稿。");
+  else if (sending.has(sendKey(agent))) hint = "正在发送给 " + agent + "…";
+  else if (running) hint = agent + " 正在处理上一条消息。";
+  else if (draft.outbox[agent]) hint = "请先确认上一条消息的发送结果。";
+  else if (sendErrors[sendKey(agent)]) hint = sendErrors[sendKey(agent)];
+  $("createHint").textContent = hint;
+}
+
+const board = new window.StudioBoard($("stage"), {
+  onBase(id) {
+    if (!nodeFor(id)) return;
+    if (draft.baseId !== id) draft.placement = null;
+    draft.baseId = id; activeTask = null; clearCompareLink();
+    saveDraft(); render();
+  },
+  onAgent(id) {
+    if (nodeFor(id)) {
+      if (draft.baseId !== id) draft.placement = null;
+      draft.baseId = id; activeTask = null; clearCompareLink();
+      saveDraft(); render();
+    }
+    setAgentOpen(true, { focusInput: true });
+  },
+  onReference(ref) {
+    if (!ref || !nodeFor(ref.nodeId)) return;
+    draft.reference = ref; draft.placement = null; mode = "select"; activeTask = null;
+    saveDraft(); render();
+    setAgentOpen(true);
+    notify("已圈选参考局部，可在右侧弹窗直接描述要求或试摆。");
+  },
+  onTask(id) {
+    const turn = state.turns.find(t => t.id === id);
+    if (turn) {
+      chooseAgent(turn.agent);
+      setAgentOpen(true);
+      const row = Array.from($("chatLog").children).find(item => item.dataset.turnId === turn.id);
+      row?.scrollIntoView({ block: "nearest" });
+    } else openTask(id);
+  },
+  onMode(next) { setMode(next); },
+  onZoom(value) { $("zoomValue").textContent = Math.round(value * 100) + "%"; },
+  onTransform(tx, ty) { abyss?.setParallax(tx, ty); }
+});
+
+function setMode(next) {
+  mode = next; renderBoard();
+}
+function renderBoard() {
+  board.setData(state, { baseId: draft.baseId, reference: draft.reference, mode, taskId: activeTask });
+  document.querySelectorAll(".tool[data-mode]").forEach(el => {
+    const active = el.dataset.mode === mode;
+    el.classList.toggle("active", active); el.setAttribute("aria-pressed", active);
+  });
+  $("pickRef").classList.toggle("armed", mode === "mark");
+  $("stageHint").textContent = {
+    select: "点击图卡切换底稿 · " + shortcutModifier + "K 呼出或收起 Agent 弹窗",
+    mark: "在任意一张图上拖出局部参考范围 · Esc 退出",
+    pan: "拖动画布自由浏览 · 滚轮缩放"
+  }[mode];
+}
+function loadImage(url) {
+  if (!imageCache.has(url)) {
+    imageCache.set(url, new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => { imageCache.delete(url); reject(new Error("图片加载失败，请检查原图文件。")); };
+      img.src = url;
+    }));
+  }
+  return imageCache.get(url);
+}
+function cropToCanvas(canvas, img, box, maxSize, contain = false) {
+  const sw = img.naturalWidth * box.w, sh = img.naturalHeight * box.h;
+  if (!contain) {
+    const scale = Math.min(maxSize / sw, maxSize / sh, 1);
+    canvas.width = Math.max(1, Math.round(sw * scale)); canvas.height = Math.max(1, Math.round(sh * scale));
+  }
+  const ctx = canvas.getContext("2d");
+  const scale = Math.min(canvas.width / sw, canvas.height / sh);
+  const w = sw * scale, h = sh * scale;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, box.x * img.naturalWidth, box.y * img.naturalHeight, sw, sh,
+    (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+}
+function renderProjectList() {
+  const list = $("projectList");
+  if (!list) return;
+  list.replaceChildren();
+  const projects = state.projects?.length
+    ? state.projects
+    : [{ id: state.projectId || "default", name: state.project || "未命名项目", nodeCount: state.nodes.length, active: true }];
+  for (const item of projects) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "project-item" + (item.active ? " is-active" : "");
+    row.setAttribute("role", "menuitemradio");
+    row.setAttribute("aria-checked", String(!!item.active));
+    const check = element("span", undefined, "project-item-check");
+    if (item.active) check.innerHTML = '<svg aria-hidden="true"><use href="#i-check"/></svg>';
+    const name = element("span", item.name, "project-item-name");
+    const count = element("span", item.nodeCount + " 张图", "project-item-count");
+    row.append(check, name, count);
+    row.addEventListener("click", () => {
+      if (item.active) { setProjectMenuOpen(false); return; }
+      switchProject(item.id);
+    });
+    list.append(row);
+  }
+}
+
+function setProjectMenuOpen(open) {
+  projectMenuOpen = !!open;
+  $("projectMenu").hidden = !projectMenuOpen;
+  $("projectMenuBtn").setAttribute("aria-expanded", String(projectMenuOpen));
+  if (projectMenuOpen) {
+    renderProjectList();
+  } else {
+    $("newProjectForm").hidden = true;
+    $("newProjectBtn").hidden = false;
+    $("newProjectInput").value = "";
+  }
+}
+
+function beginProjectRename() {
+  if (renamingProject || !online) return;
+  setProjectMenuOpen(false);
+  renamingProject = true;
+  const titleEl = $("projectTitle");
+  const input = $("projectTitleInput");
+  titleEl.hidden = true;
+  input.hidden = false;
+  input.value = state.project || titleEl.textContent || "";
+  input.focus();
+  input.select();
+}
+
+async function finishProjectRename(commit) {
+  if (!renamingProject) return;
+  renamingProject = false;
+  const titleEl = $("projectTitle");
+  const input = $("projectTitleInput");
+  const nextName = input.value.trim();
+  input.hidden = true;
+  titleEl.hidden = false;
+  if (!commit || !nextName || nextName === state.project) return;
+  const previous = state.project;
+  state.project = nextName;
+  titleEl.textContent = nextName;
+  document.title = nextName + " · Juu Canvas";
+  try {
+    const res = await post("/api/project/rename", { name: nextName, projectId: state.projectId });
+    state.project = res.project;
+    if (res.projects) state.projects = res.projects;
+    signature = "";
+    render();
+    notify("已重命名为「" + res.project + "」");
+  } catch (error) {
+    state.project = previous;
+    titleEl.textContent = previous;
+    document.title = previous + " · Juu Canvas";
+    notify(error.message);
+  }
+}
+
+function applyProjectSnapshot(next, { resetView = false } = {}) {
+  const previous = state;
+  const projectId = next.projectId || "default";
+  const switched = projectId !== previous.projectId;
+  state = { ...next, projectId, turns: next.turns || [], providers: next.providers || {}, projects: next.projects || [] };
+  activateDraft(state);
+  signature = JSON.stringify(next);
+  directionTitles.clear();
+  for (const turn of state.turns) {
+    for (const direction of StudioBoard.directionsFor(turn)) {
+      if (direction.resultId && direction.title) directionTitles.set(direction.resultId, direction.title);
+    }
+  }
+  for (const agent of agentList()) {
+    const queued = draft.outbox[agent];
+    if (queued && state.turns.some(t => t.id === queued.id && t.agent === agent)) acknowledge(queued);
+  }
+  if (switched) {
+    activeTask = null; logSignature = ""; ++composeEpoch;
+    for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  }
+  if (!nodeFor(draft.baseId)) {
+    draft.baseId = state.nodes[0]?.id || null;
+    draft.reference = null;
+    draft.placement = null;
+    activeTask = null;
+    logSignature = "";
+    saveDraft();
+  }
+  if (draft.reference && !nodeFor(draft.reference.nodeId)) {
+    draft.reference = null;
+    draft.placement = null;
+  }
+  if (switched || resetView) {
+    board.autoFit = true;
+    board.comparison = null;
+  }
+  render();
+  if (switched || resetView) board.fit();
+  return { previous, switched };
+}
+
+async function switchProject(projectId) {
+  setProjectMenuOpen(false);
+  try {
+    const next = await post("/api/projects/switch", { projectId });
+    renderedCounter = ++readCounter;
+    applyProjectSnapshot(next, { resetView: true });
+    notify("已切换到项目「" + (next.project || "未命名项目") + "」");
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+async function createNewProject(name) {
+  const clean = (name || "").trim();
+  if (!clean) return;
+  setProjectMenuOpen(false);
+  try {
+    const next = await post("/api/projects", { name: clean });
+    renderedCounter = ++readCounter;
+    applyProjectSnapshot(next, { resetView: true });
+    notify("已新建项目「" + next.project + "」");
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+async function uploadCanvasImage(file) {
+  if (!file || !draft.projectId) return;
+  const owner = draft;
+  const projectName = state.project;
+  const stem = file.name.replace(/\.[^.]+$/, "");
+  try {
+    const node = await request("/api/projects/upload?projectId=" + encodeURIComponent(owner.projectId), {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "image/png",
+        "X-Node-Name": encodeURIComponent(stem)
+      },
+      body: file
+    });
+    await refresh();
+    owner.baseId = node.id;
+    owner.reference = null;
+    owner.placement = null;
+    saveDraft(owner);
+    if (draft === owner && nodeFor(node.id)) {
+      render();
+      board.focus(node.id);
+    }
+    notify("已上传图片 " + node.label + " 到「" + projectName + "」");
+  } catch (error) {
+    notify(error.message);
+  }
+}
+
+function render() {
+  const projectName = state.project || "未命名项目";
+  if ($("projectTitle") && !renamingProject) $("projectTitle").textContent = projectName;
+  document.title = projectName + " · Juu Canvas";
+  const histCrumb = document.querySelector("#historyDialog .breadcrumb");
+  if (histCrumb) histCrumb.textContent = projectName;
+  if ($("emptyCanvas")) $("emptyCanvas").hidden = !online || state.nodes.length > 0;
+  if (projectMenuOpen) renderProjectList();
+  renderBoard();
+  const base = nodeFor(draft.baseId);
+  const baseRow = $("baseRow"); baseRow.replaceChildren();
+  if (base) {
+    const img = element("img"); img.src = base.url; img.alt = "";
+    const meta = element("div", undefined, "base-meta");
+    meta.append(element("strong", base.label + " · " + nameFor(base)), element("small", (isDefaultOriginal(base) && originalFiles[base.id]) || base.source));
+    baseRow.append(img, meta);
+  } else {
+    const meta = element("div", undefined, "base-meta");
+    meta.append(element("strong", "空白画布"), element("small", "直接描述即可从零出图"));
+    baseRow.append(meta);
+  }
+  const ref = draft.reference, refNode = ref && nodeFor(ref.nodeId);
+  $("pickRef").hidden = !!refNode; $("clearRef").hidden = !refNode; $("refRow").hidden = !refNode;
+  $("pickRef").disabled = !state.nodes.length;
+  if (refNode) {
+    $("refTitle").textContent = refNode.label + " · " + nameFor(refNode);
+    $("compose").textContent = draft.placement ? "调位置 ↗" : "试摆 ↗";
+    loadImage(refNode.url).then(img => {
+      if (draft.reference === ref) cropToCanvas($("refThumb"), img, ref, 144, true);
+    }).catch(showError);
+  }
+  renderAgentMenu();
+  $("instructionLabel").textContent = "给 " + draft.agent + " 发消息";
+  renderChat();
+  updateCreate();
+  if ($("historyDialog").open) renderHistory();
+  if ($("taskDialog").open) renderTask();
+}
+async function refresh() {
+  const counter = ++readCounter;
+  try {
+    const next = await request("/api/state");
+    if (counter < renderedCounter) return;
+    renderedCounter = counter;
+    const sig = JSON.stringify(next);
+    if (sig !== signature) {
+      const { previous } = applyProjectSnapshot(next);
+      for (const task of next.tasks) {
+        if (task.status === "completed" && previous.tasks.some(t => t.id === task.id && t.status === "pending")) {
+          notify("版本 " + nodeLabel(task.resultId) + " 已接到 " + nodeLabel(task.baseId) + " 下方。");
+        }
+      }
+    }
+    connection(true);
+    openRequestedComparison();
+  } catch (error) {
+    if (counter >= renderedCounter) {
+      renderedCounter = counter;
+      connection(false);
+      $("stageHint").textContent = "请从安装好的 Juu Studio Canvas 或原工程启动器重新打开画布";
+    }
+  }
+}
+function focusNode(id) {
+  if (!nodeFor(id)) return;
+  if (draft.baseId !== id) draft.placement = null;
+  draft.baseId = id; mode = "select"; activeTask = null; clearCompareLink();
+  saveDraft(); render(); board.focus(id);
+}
+function renderHistory() {
+  const versions = $("versions"), tasks = $("taskList"); versions.replaceChildren(); tasks.replaceChildren();
+  for (const node of state.nodes) {
+    const row = element("div", undefined, "version-row"), img = element("img");
+    img.src = node.url; img.alt = "";
+    const meta = element("div");
+    meta.append(element("strong", node.label + " · " + nameFor(node)), element("small", node.parentId ? "底稿 " + nodeLabel(node.parentId) + " · " + node.source : "原始方案"));
+    const actions = element("div", undefined, "row-actions");
+    actions.append(button("定位", "link-button", () => { $("historyDialog").close(); focusNode(node.id); }));
+    const isFinal = state.finalId === node.id;
+    actions.append(button(isFinal ? "撤销定稿" : "设为定稿", "link-button quiet", async () => {
+      try { await post("/api/final", { nodeId: isFinal ? null : node.id }); await refresh(); }
+      catch (error) { showError(error); }
+    }));
+    if (isFinal) meta.append(element("span", "定稿", "status-label"));
+    row.append(img, meta, actions); versions.append(row);
+  }
+  const legacyTasks = state.tasks.filter(task => !task.turnId);
+  if (!legacyTasks.length) return;
+  tasks.append(element("h3", "手动改图记录"));
+  for (const task of legacyTasks.reverse()) {
+    const row = element("div", undefined, "task-row"), meta = element("div");
+    meta.append(element("strong", "从 " + nodeLabel(task.baseId) + " 改图 · " + task.agent), element("small", statusNames[task.status] || task.status));
+    row.append(meta, button("查看", "link-button", () => { $("historyDialog").close(); openTask(task.id); })); tasks.append(row);
+  }
+}
+function openTask(id) {
+  if (!taskFor(id)) return;
+  activeTask = id;
+  renderBoard(); renderTask(); openDialog($("taskDialog"));
+}
+function renderTask() {
+  const task = taskFor(activeTask);
+  if (!task) return;
+  $("taskTitle").textContent = statusNames[task.status] || "任务详情";
+  $("taskKicker").textContent = task.agent + " / 底稿 " + nodeLabel(task.baseId);
+  const content = $("taskContent"); content.replaceChildren();
+  const refs = task.reference ? "参考 " + nodeLabel(task.reference.nodeId) + " 的圈选局部" : "仅用底稿";
+  content.append(element("p", refs + (task.placement ? " · 已附试摆位置" : ""), "meta-line"), element("div", task.instruction, "task-brief"));
+  if (task.status === "completed") {
+    content.append(button("定位结果 " + nodeLabel(task.resultId), "primary", () => { $("taskDialog").close(); focusNode(task.resultId); }));
+    return;
+  }
+  if (task.status !== "pending") return;
+  if (task.turnId) {
+    content.append(element("p", "生成进度保存在对应助手的对话中。", "subtle"));
+    return;
+  }
+  const actions = element("div", undefined, "actions");
+  actions.append(button("导入已有结果", "btn glass-pill-btn", () => input.click()));
+  const input = element("input"); input.type = "file"; input.accept = "image/png,image/jpeg,image/webp"; input.hidden = true;
+  input.addEventListener("change", async () => {
+    const file = input.files[0]; if (!file) return;
+    try {
+      await request("/api/tasks/" + task.id + "/result", { method: "POST", headers: { "Content-Type": file.type }, body: file });
+      await refresh();
+    } catch (error) { showError(error); }
+  });
+  content.append(actions, input, element("h3", "结果回填位置"), element("div", task.outputPath, "task-copy"), element("p", "新图保存后会自动接到底稿下方，也可以导入一张已有结果。", "subtle"));
+  const cancel = button("取消这个等待中的任务", "link-button quiet", async () => {
+    try { await post("/api/tasks/" + task.id + "/cancel", {}); await refresh(); }
+    catch (error) { showError(error); }
+  });
+  content.append(cancel);
+}
+function acknowledge(payload) {
+  const owner = projectDrafts.get(payload.projectId);
+  if (owner?.outbox[payload.agent]?.id !== payload.id) return;
+  delete owner.outbox[payload.agent];
+  delete sendErrors[sendKey(payload.agent, payload.projectId)];
+  if (owner.messages[payload.agent]?.trim() === payload.text) owner.messages[payload.agent] = "";
+  if (draft === owner && draft.agent === payload.agent) $("instruction").value = owner.messages[payload.agent] || "";
+  saveDraft(owner);
+}
+
+function clearCompareLink() {
+  if (new URLSearchParams(location.hash.slice(1)).has("compare"))
+    history.replaceState(null, "", location.pathname + location.search);
+}
+
+function compareTurn(turn) {
+  board.focusComparison(turn.id);
+  if (window.innerWidth <= 800) setAgentOpen(false);
+  history.replaceState(null, "", "#compare=" + encodeURIComponent(turn.id));
+}
+
+function openRequestedComparison() {
+  if (!requestedCompare || !online) return;
+  const turn = state.turns.find(t => t.id === requestedCompare);
+  requestedCompare = null;
+  if (!turn || StudioBoard.directionsFor(turn).length < 2) {
+    notify("这个链接指向的方向组尚不可用。");
+    return;
+  }
+  chooseAgent(turn.agent);
+  const log = $("chatLog");
+  const row = Array.from(log.children).find(item => item.dataset.turnId === turn.id);
+  if (row) log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top;
+  compareTurn(turn);
+}
+
+window.addEventListener("hashchange", () => {
+  requestedCompare = new URLSearchParams(location.hash.slice(1)).get("compare");
+  openRequestedComparison();
+});
+
+function makeAgentAvatar() {
+  const badge = element("span", undefined, "agent-badge-dot");
+  badge.innerHTML = '<svg aria-hidden="true"><use href="#i-sparkle"/></svg>';
+  return badge;
+}
+
+function renderTurnResults(section, turn, directions) {
+  const many = directions.length > 1;
+  if (many) {
+    const group = element("div", undefined, "chat-directions");
+    const ready = directions.filter(v => nodeFor(v.resultId)).length;
+    group.append(element("strong", "方向对比 · " + ready + "/" + directions.length + " 已回填"),
+      button("画布并排看 ↗", "link-button", () => compareTurn(turn)));
+    section.append(group);
+  }
+  let grid = null;
+  directions.forEach((direction, i) => {
+    const result = nodeFor(direction.resultId);
+    const title = direction.title || result?.variantTitle || (many ? "方向 " + (i + 1) : "");
+    if (!result) {
+      const row = element("div", undefined, "chat-direction-state" + (direction.status === "error" ? " is-error" : ""));
+      row.append(element("strong", title || "改图"), element("span", StudioBoard.progressLabel(direction.status)));
+      if (direction.error) row.append(element("small", direction.error));
+      section.append(row);
+      return;
+    }
+    if (!grid) {
+      grid = element("div", undefined, "chat-results-grid");
+      section.append(grid);
+    }
+    const locate = button("", "chat-result", () => {
+      focusNode(result.id);
+      if (window.innerWidth <= 800) setAgentOpen(false);
+    });
+    const image = element("img"); image.src = result.url; image.alt = "";
+    const meta = element("span");
+    meta.append(element("strong", result.label + " · " + (title || nameFor(result))), element("small", "+ 定位并用作底稿 ↗"));
+    locate.append(image, meta);
+    grid.append(locate);
+  });
+}
+
+function showTurn(turn) {
+  const section = element("article", undefined, "chat-turn");
+  section.dataset.turnId = turn.id;
+  const top = element("header", undefined, "message-head is-user");
+  const context = ["底稿 " + nodeLabel(turn.baseId)];
+  if (turn.reference?.nodeId) context.push("参考 " + nodeLabel(turn.reference.nodeId));
+  if (turn.mode === "image") context.push("直接出图");
+  top.append(element("small", context.join(" · ")));
+  section.append(top, element("div", turn.text, "chat-text chat-user"));
+  const author = element("header", undefined, "message-head is-agent");
+  author.append(makeAgentAvatar(), element("span", turn.agent));
+  section.append(author);
+  if (turn.reply) section.append(element("div", turn.reply, "chat-text chat-reply"));
+  const directions = StudioBoard.directionsFor(turn);
+  if (turn.status === "running" && !directions.length)
+    section.append(element("p", turn.mode === "image" ? "正在出图…" : "正在处理…", "chat-state"));
+  if (turn.status === "error") {
+    section.append(element("p", turn.error || "本轮未能完成。", "chat-state chat-error"));
+    const restore = button("将消息放回输入框", "link-button chat-retry", () => {
+      const current = draft.messages[draft.agent] || "";
+      const value = current ? current + "\n" + turn.text : turn.text;
+      if (value.length > $("instruction").maxLength) return notify("输入框空间不足，请先保存已有草稿。");
+      $("instruction").value = value;
+      draft.messages[draft.agent] = value;
+      saveDraft(); updateCreate(); $("instruction").focus();
+    });
+    section.append(restore);
+  }
+  renderTurnResults(section, turn, directions);
+  return section;
+}
+
+function renderChat() {
+  const agent = draft.agent;
+  const turns = state.turns.filter(turn => turn.agent === agent);
+  const pending = draft.outbox[agent];
+  const stamp = JSON.stringify([draft.projectId, agent, turns, pending, sending.has(sendKey(agent)), sendErrors[sendKey(agent)], state.nodes.map(n => [n.id, n.label, n.variantTitle, n.url]), online, state.providers?.[agent]?.available]);
+  if (stamp === logSignature) return;
+  logSignature = stamp;
+  const log = $("chatLog");
+  const atEnd = logAgent !== agent || log.scrollHeight - log.scrollTop - log.clientHeight < 50;
+  const oldTop = log.scrollTop;
+  logAgent = agent;
+  log.setAttribute("aria-label", agent + " 对话记录");
+  log.replaceChildren();
+  if (!turns.length && !pending) log.append(element("p", "和 " + agent + " 讨论当前底稿，或直接描述画面出图。", "chat-empty"));
+  for (const turn of turns) log.append(showTurn(turn));
+  if (pending && !turns.some(t => t.id === pending.id)) {
+    const box = element("article", undefined, "chat-turn");
+    box.append(element("header", "底稿 " + nodeLabel(pending.baseId), "message-head is-user"), element("div", pending.text, "chat-text chat-user"));
+    if (sending.has(sendKey(agent))) box.append(element("p", "正在发送…", "chat-state"));
+    else {
+      box.append(element("p", sendErrors[sendKey(agent)] || "发送结果待确认。重试会使用原消息编号。", "chat-state chat-error"));
+      const retry = button("重试原消息", "link-button chat-retry", () => deliver(pending));
+      retry.disabled = !online || !state.providers?.[agent]?.available;
+      box.append(retry);
+    }
+    log.append(box);
+  }
+  log.scrollTop = atEnd ? log.scrollHeight : oldTop;
+}
+
+function createTurn(mode) {
+  if ((mode === "image" ? $("generate") : $("create")).disabled) return;
+  const agent = draft.agent;
+  const payload = { id: crypto.randomUUID(), projectId: draft.projectId, agent, baseId: draft.baseId,
+    reference: draft.reference, placement: draft.placement, text: draft.messages[agent].trim(), mode };
+  draft.outbox[agent] = payload; saveDraft();
+  deliver(payload);
+}
+
+async function deliver(payload) {
+  const { id, agent, projectId } = payload;
+  const owner = draft;
+  const key = sendKey(agent, projectId);
+  if (projectId !== owner.projectId || owner.outbox[agent]?.id !== id || owner.agent !== agent
+      || !online || !state.providers?.[agent]?.available || sending.has(key)) return;
+  sending.add(key); delete sendErrors[key]; renderChat(); updateCreate();
+  try {
+    const turn = await post("/api/chat", payload);
+    if (turn.id !== id || turn.agent !== agent) throw new Error("本地服务返回了另一条消息，等待同步确认。");
+    if (draft === owner) {
+      renderedCounter = ++readCounter;
+      if (!state.turns.some(t => t.id === id)) state.turns.push(turn);
+    }
+    acknowledge(payload);
+  } catch (error) {
+    if (owner.outbox[agent]?.id === id) {
+      sendErrors[key] = error.message;
+      if (error.httpStatus >= 400 && error.httpStatus < 500) delete owner.outbox[agent];
+      else sendErrors[key] = "发送结果待确认。恢复连接后可重试原消息。";
+      saveDraft(owner);
+    }
+  } finally {
+    sending.delete(key); renderChat(); updateCreate();
+    await refresh();
+  }
+}
+
+async function openPlacement() {
+  const ref = draft.reference, base = nodeFor(draft.baseId);
+  if (!ref || !base) return;
+  const epoch = ++composeEpoch;
+  try {
+    const [baseImg, refImg] = await Promise.all([loadImage(base.url), loadImage(nodeFor(ref.nodeId).url)]);
+    if (epoch !== composeEpoch || draft.reference !== ref || draft.baseId !== base.id) return;
+    $("placementBase").src = baseImg.src;
+    cropToCanvas($("placementPatch"), refImg, ref, 640);
+    placementAspect = (refImg.naturalWidth * ref.w / (refImg.naturalHeight * ref.h)) / (baseImg.naturalWidth / baseImg.naturalHeight);
+    const w = Math.min(.32, placementAspect * .65), h = w / placementAspect;
+    editPlacement = draft.placement ? { ...draft.placement } : { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
+    const maxPercent = Math.min(1, placementAspect) * 100;
+    $("patchSize").max = maxPercent; $("patchSize").min = Math.min(4, maxPercent / 4); $("patchSize").step = "any";
+    paintPatch(); openDialog($("composeDialog"));
+  } catch (error) { showError(error); }
+}
+function paintPatch() {
+  const patch = $("placementPatch");
+  for (const [attr, field] of Object.entries({ left: "x", top: "y", width: "w", height: "h" })) patch.style[attr] = (editPlacement[field] * 100) + "%";
+  $("patchSize").value = editPlacement.w * 100;
+}
+function movePatch(x, y) {
+  editPlacement.x = clamp(x, 0, 1 - editPlacement.w); editPlacement.y = clamp(y, 0, 1 - editPlacement.h); paintPatch();
+}
+$("placementPatch").addEventListener("pointerdown", e => {
+  const rect = $("placementFrame").getBoundingClientRect();
+  editDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: editPlacement.x, top: editPlacement.y, rect };
+  e.currentTarget.setPointerCapture(e.pointerId); e.preventDefault();
+});
+$("placementPatch").addEventListener("pointermove", e => {
+  if (editDrag?.id !== e.pointerId) return;
+  movePatch(editDrag.left + (e.clientX - editDrag.x) / editDrag.rect.width, editDrag.top + (e.clientY - editDrag.y) / editDrag.rect.height);
+});
+for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) $("placementPatch").addEventListener(event, () => { editDrag = null; });
+$("placementPatch").addEventListener("keydown", e => {
+  const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!d) return; e.preventDefault();
+  const step = e.shiftKey ? .05 : .01; movePatch(editPlacement.x + d[0] * step, editPlacement.y + d[1] * step);
+});
+$("patchSize").addEventListener("input", e => {
+  editPlacement.w = Number(e.target.value) / 100;
+  editPlacement.h = Math.min(1, editPlacement.w / placementAspect);
+  movePatch(editPlacement.x, editPlacement.y);
+});
+$("applyPlacement").addEventListener("click", () => { draft.placement = { ...editPlacement }; saveDraft(); render(); $("composeDialog").close(); });
+$("removePlacement").addEventListener("click", () => { draft.placement = null; saveDraft(); render(); $("composeDialog").close(); });
+
+for (const close of document.querySelectorAll("[data-close]")) close.addEventListener("click", () => close.closest("dialog").close());
+for (const dialog of document.querySelectorAll("dialog")) dialog.addEventListener("close", () => { dialog.querySelectorAll(".inline-error").forEach(el => el.remove()); });
+$("taskDialog").addEventListener("close", () => { activeTask = null; renderBoard(); });
+$("composeDialog").addEventListener("close", () => { editDrag = null; });
+for (const el of document.querySelectorAll(".tool[data-mode]")) el.addEventListener("click", () => setMode(el.dataset.mode));
+
+function chooseAgent(agent) {
+  if (!agentList().includes(agent)) return;
+  draft.agent = agent;
+  $("instruction").value = draft.messages[agent] || "";
+  saveDraft(); render();
+}
+
+$("agentSelectBtn").addEventListener("click", e => {
+  e.stopPropagation();
+  setAgentMenuOpen(!agentMenuOpen);
+});
+
+$("agentToggle").addEventListener("click", () => setAgentOpen(true, { focusInput: true }));
+$("closeAgent").addEventListener("click", () => setAgentOpen(false));
+
+// Top-left project rename (double-click) & project switcher popover
+$("projectTitle").addEventListener("dblclick", e => {
+  e.stopPropagation();
+  beginProjectRename();
+});
+$("projectTitle").addEventListener("keydown", e => {
+  if (e.key === "Enter" || e.key === "F2") {
+    e.preventDefault();
+    beginProjectRename();
+  }
+});
+$("projectTitleInput").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing) {
+    e.preventDefault();
+    finishProjectRename(true);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    finishProjectRename(false);
+  }
+});
+$("projectTitleInput").addEventListener("blur", () => finishProjectRename(true));
+
+$("projectMenuBtn").addEventListener("click", e => {
+  e.stopPropagation();
+  if (renamingProject) finishProjectRename(true);
+  setProjectMenuOpen(!projectMenuOpen);
+});
+$("newProjectBtn").addEventListener("click", () => {
+  $("newProjectBtn").hidden = true;
+  $("newProjectForm").hidden = false;
+  $("newProjectInput").value = "";
+  $("newProjectInput").focus();
+});
+$("newProjectForm").addEventListener("submit", e => {
+  e.preventDefault();
+  createNewProject($("newProjectInput").value);
+});
+$("newProjectInput").addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    $("newProjectForm").hidden = true;
+    $("newProjectBtn").hidden = false;
+  }
+});
+document.addEventListener("pointerdown", e => {
+  if (projectMenuOpen && !e.target.closest("#projectMenu") && !e.target.closest("#projectMenuBtn")) {
+    setProjectMenuOpen(false);
+  }
+  if (agentMenuOpen && !e.target.closest("#agentMenu") && !e.target.closest("#agentSelectBtn")) {
+    setAgentMenuOpen(false);
+  }
+});
+
+// Upload image onto current canvas (dock button, empty-canvas button, or drag-and-drop)
+$("uploadImageBtn").addEventListener("click", () => $("uploadImageInput").click());
+$("emptyUploadBtn").addEventListener("click", () => $("uploadImageInput").click());
+$("emptyAgentBtn").addEventListener("click", () => setAgentOpen(true, { focusInput: true }));
+$("uploadImageInput").addEventListener("change", async e => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (file) await uploadCanvasImage(file);
+});
+$("designCanvas").addEventListener("dragover", e => {
+  if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
+});
+$("designCanvas").addEventListener("drop", async e => {
+  const file = [...(e.dataTransfer?.files || [])].find(f => /^image\/(png|jpeg|webp)$/.test(f.type));
+  if (!file) return;
+  e.preventDefault();
+  await uploadCanvasImage(file);
+});
+
+$("zoomOut").addEventListener("click", () => board.zoomBy(1 / 1.15));
+$("zoomIn").addEventListener("click", () => board.zoomBy(1.15));
+$("fit").addEventListener("click", () => board.fit());
+$("pickRef").addEventListener("click", () => {
+  setMode("mark");
+  if (window.innerWidth < 800) setAgentOpen(false);
+});
+$("clearRef").addEventListener("click", () => { draft.reference = null; draft.placement = null; saveDraft(); render(); });
+$("compose").addEventListener("click", openPlacement);
+$("create").addEventListener("click", () => createTurn("auto"));
+$("generate").addEventListener("click", () => createTurn("image"));
+$("history").addEventListener("click", () => { renderHistory(); openDialog($("historyDialog")); });
+$("instruction").value = draft.messages[draft.agent] || "";
+$("instruction").addEventListener("input", e => {
+  draft.messages[draft.agent] = e.target.value;
+  if (!draft.outbox[draft.agent]) delete sendErrors[sendKey(draft.agent)];
+  saveDraft(); updateCreate();
+});
+$("instruction").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.isComposing && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault(); createTurn("auto");
+  }
+});
+
+// Global shortcuts: ⌘K / Ctrl+K toggles Agent popup; Esc collapses popup; V/H/M switch canvas tools
+window.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    setAgentOpen(!agentOpen, { focusInput: !agentOpen });
+    return;
+  }
+  const hasDialog = !!document.querySelector("dialog[open]");
+  if (hasDialog) return;
+  if (e.key === "Escape") {
+    if (agentMenuOpen) { setAgentMenuOpen(false); return; }
+    if (projectMenuOpen) { setProjectMenuOpen(false); return; }
+    if (mode === "mark") { setMode("select"); return; }
+    if (agentOpen) { setAgentOpen(false); return; }
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "TEXTAREA" || tag === "INPUT") return;
+  const key = e.key.toLowerCase();
+  if (key === "v") setMode("select");
+  else if (key === "h") setMode("pan");
+  else if (key === "m") setMode("mark");
+});
+
+window.addEventListener("resize", updatePanelInset);
+
+setAgentOpen(agentOpen);
+render();
+if (location.protocol === "file:") connection(false);
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 1500);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
