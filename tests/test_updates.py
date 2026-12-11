@@ -33,6 +33,8 @@ CANVAS_FEATURES = {
     "features/sketch.py", "features/sketch_macos.js", "features/reference_sheet_macos.js",
     "assets/handoff.js", "assets/handoff.css", "assets/handoff-review.js",
     "assets/handoff-review.css", "assets/handoff-export.js",
+    "assets/handoff-revision.js", "assets/handoff-revision.css",
+    "features/handoff_files.py", "features/handoff_revision.py",
 }
 BASE_VERSION = "1.1.0"
 PROCESS_ENTRY = """

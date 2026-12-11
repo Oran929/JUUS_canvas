@@ -2,23 +2,40 @@
 
 // Embed each source image once. SVG references let the offline file show both
 // the full annotated image and the individual views cropped from that source.
-window.exportCanvasHandoff = async function ({project, projectId, node, nodes, finalId, link}) {
+window.exportCanvasHandoff = async function ({project, projectId, node, nodes, finalId, link, modelLink}) {
   const review = window.HandoffReview;
   const marks = node.handoffMarks || [], frames = node.handoffViews || {};
-  const sources = [...new Set([node.id, ...Object.values(frames).map(f => f.sourceNodeId), ...marks.map(m => m.sourceNodeId || node.id)])];
+  const sources = new Set([node.id, ...Object.values(frames).map(f => f.sourceNodeId), ...marks.map(m => m.sourceNodeId || node.id)]);
+  const modelFiles = new Map();
+  for (const mark of marks) {
+    if (!mark.review) continue;
+    for (const option of mark.review.options) sources.add(option.nodeId);
+    for (const decision of mark.review.decisions) {
+      if (decision.baseline) sources.add(decision.baseline.nodeId);
+      if (decision.option) sources.add(decision.option.nodeId);
+      for (const submission of decision.submissions) {
+        sources.add(submission.nodeId);
+        if (submission.sectionNodeId) sources.add(submission.sectionNodeId);
+        if (submission.modelFileId) modelFiles.set(submission.modelFileId, submission.modelFileName);
+      }
+    }
+  }
+  function dataURL(blob) {
+    return new Promise((resolve,reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(new Error("交接附件读取失败。"));
+      reader.readAsDataURL(blob);
+    });
+  }
   const images = new Map();
-  for (const [index,id] of sources.entries()) {
+  for (const id of sources) {
     const source = nodes.find(n => n.id === id);
     if (!source) throw new Error("有视图或标注找不到来源图片。");
     const response = await fetch(source.url);
     if (!response.ok) throw new Error("无法读取 " + source.label + " 的原图。");
     const blob = await response.blob();
-    const data = await new Promise((resolve,reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error("图片读取失败。"));
-      reader.readAsDataURL(blob);
-    });
+    const data = await dataURL(blob);
     const objectURL = URL.createObjectURL(blob);
     let size;
     try {
@@ -27,7 +44,7 @@ window.exportCanvasHandoff = async function ({project, projectId, node, nodes, f
       await image.decode();
       size = {width:image.naturalWidth, height:image.naturalHeight};
     } finally { URL.revokeObjectURL(objectURL); }
-    images.set(id, { ...size, key:"image-"+index, source, data });
+    images.set(id, { ...size, key:"image-"+images.size, source, data });
   }
   const doc = document.implementation.createHTMLDocument(project + " · " + node.label + " 建模交接");
   doc.documentElement.lang = "zh-CN";
@@ -45,6 +62,8 @@ window.exportCanvasHandoff = async function ({project, projectId, node, nodes, f
     *{box-sizing:border-box}body{max-width:1000px;margin:auto;padding:26px;color:#282c30;background:#f6f5f1;font:16px/1.6 system-ui,sans-serif}h1{line-height:1.25}h2{margin-top:1.5em}
     figure{margin:12px 0;padding:14px;background:white;border:1px solid #d9d7d0;border-radius:10px}figure>svg{display:block;width:100%;max-height:64vh}
     .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.grid figure>svg{height:180px}a{color:#12666b}li{padding:7px}li:target{background:#fff2b9}
+    .revision{margin:12px 0;padding:12px;border-left:3px solid #37757b;background:#fbfaf7}.revision h3,.revision h4{margin:8px 0}.revision time{margin-left:8px;color:#555;font-size:.9em}
+    .compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:8px}.compare figure{margin:4px 0;padding:8px}.compare figure>svg{height:150px}.compare figcaption{overflow-wrap:anywhere}
     svg a:target circle{stroke:#ffc23b;stroke-width:8px}pre{white-space:pre-wrap;overflow-wrap:anywhere}small{display:block;color:#555}
     @media(max-width:640px){body{padding:14px}.grid{grid-template-columns:1fr}}@media print{figure,li{break-inside:avoid}}
   `));
@@ -59,6 +78,56 @@ window.exportCanvasHandoff = async function ({project, projectId, node, nodes, f
     pic.append(svg("use",{href:"#"+im.key})); return pic;
   }
   for (const im of images.values()) defs.append(svg("image",{id:im.key,href:im.data,width:im.width,height:im.height}));
+  function comparisonImage(nodeId, title, rect, note) {
+    const im = images.get(nodeId), fig = make("figure");
+    const clip = rect || {x:0,y:0,w:1,h:1};
+    const bounds = [clip.x*im.width, clip.y*im.height, clip.w*im.width, clip.h*im.height];
+    const pic = svg("svg",{viewBox:"0 0 "+bounds.slice(2).join(" "),role:"img","aria-label":title});
+    const region = svg("svg",{viewBox:bounds.join(" "),width:bounds[2],height:bounds[3],overflow:"hidden"});
+    region.append(svg("use",{href:"#"+im.key})); pic.append(region);
+    const cap = make("figcaption");
+    cap.append(make("strong",title), doc.createTextNode(" · "),anchor("整图","#source-"+im.key));
+    if (note) cap.append(make("small",note));
+    fig.append(pic,cap);
+    return fig;
+  }
+  function addRevision(row, mark) {
+    const flow = mark.review, group = make("section");
+    group.className = "revision";
+    group.append(make("h3","改法与复核 · "+window.HandoffRevision.stage(flow)));
+    const crop = window.HandoffRevision.defaultRect(mark);
+    const grid = make("div"); grid.className = "compare";
+    if (mark.sourceNodeId && mark.sourceNodeId !== node.id) grid.append(comparisonImage(node.id,"设计依据 "+node.label));
+    grid.append(comparisonImage(mark.sourceNodeId || node.id,"问题原图",crop));
+    for (const option of flow.options) grid.append(comparisonImage(option.nodeId,option.title,option.rect || crop,option.note));
+    group.append(grid);
+    for (const [index,decision] of flow.decisions.entries()) {
+      const kept = decision.optionId === "current";
+      const stamp = make("time",decision.at); stamp.dateTime = decision.at;
+      const heading = make("h4",(index === flow.decisions.length-1 ? "本次选择" : "此前选择")+" · "+(kept ? "保留当前" : decision.option.title));
+      heading.append(stamp); group.append(heading);
+      const base = decision.baseline || mark;
+      const decisionCrop = window.HandoffRevision.defaultRect(base);
+      const picked = make("div"); picked.className = "compare";
+      picked.append(comparisonImage(base.nodeId || mark.sourceNodeId || node.id,"选择时的原图",decisionCrop));
+      if (!kept) picked.append(comparisonImage(decision.option.nodeId,"选定时的改法 · "+decision.option.title,
+        decision.option.rect || decisionCrop,decision.option.note));
+      group.append(picked);
+      for (const [i,sub] of decision.submissions.entries()) {
+        const verdict = sub.result?.verdict;
+        const state = verdict === "passed" ? "复核通过" : verdict === "changes" ? "已退回修改" :
+          (i === decision.submissions.length-1 && index === flow.decisions.length-1 ? "待复核" : "未复核，由后续记录接替");
+        group.append(make("strong","回挂 "+sub.versionLabel+" · "+state));
+        const proof = make("div"); proof.className = "compare";
+        proof.append(comparisonImage(sub.nodeId,sub.versionLabel+" · 改后截图",sub.rect || decisionCrop,sub.note));
+        if (sub.sectionNodeId) proof.append(comparisonImage(sub.sectionNodeId,"剖面或补充证据"));
+        group.append(proof);
+        if (sub.modelFileId) group.append(anchor("模型文件 · "+sub.modelFileName,"#model-"+sub.modelFileId));
+        if (sub.result) group.append(make("p","复核记录 · "+sub.result.at+(sub.result.note ? " · "+sub.result.note : "")));
+      }
+    }
+    row.append(group);
+  }
   const list = make("ol");
   marks.forEach((m,i) => {
     const row = make("li"); row.id = "row-"+i;
@@ -67,14 +136,15 @@ window.exportCanvasHandoff = async function ({project, projectId, node, nodes, f
     const viewName = review.views[m.view] || ({ reference:"外观参考", bottom:"底视", section:"剖面" })[m.view];
     row.append(make("strong",m.title+value),doc.createTextNode(" · "+kind+" · "+(m.status==="confirmed"?"已确认":"待核对")+" · "+viewName+"　"),
       anchor("图上位置","#pin-"+i),doc.createTextNode(" · "),anchor("原画布",link(m.id)));
-    if (m.note) row.append(make("small",m.note));
+    if (m.note) row.append(make("small",(m.kind === "question" && m.review ? "问题说明 · " : "")+m.note));
+    if (m.review && (m.review.options.length || m.review.decisions.length)) addRevision(row,m);
     list.append(row);
   });
   main.append(make("h2","尺寸与问题"),marks.length ? list : make("p","这一版还没有交接标注。"));
   main.append(make("h2","原图与标注"));
   for (const [id,im] of images) {
-    const fig = make("figure");
-    fig.append(make("figcaption",im.source.label+(id===node.id?" · 交接版本原图":" · 视图来源")));
+    const fig = make("figure"); fig.id = "source-"+im.key;
+    fig.append(make("figcaption",im.source.label+" · "+(im.source.variantTitle || (id===node.id?"交接版本原图":"视图来源"))));
     const pic = picture(im,[0,0,im.width,im.height]);
     const radius = Math.max(1, Math.min(im.width,im.height)*0.018);
     marks.forEach((m,i) => {
@@ -110,6 +180,15 @@ window.exportCanvasHandoff = async function ({project, projectId, node, nodes, f
     fig.append(review.diagram(doc,role,frame,im,layout,"#"+im.key,true),
       make("figcaption",review.evidence[frame.evidence]+" · 来源 "+im.source.label),
       make("small",review.comparison(role,frame,im,marks)));
+  }
+  if (modelFiles.size) main.append(make("h2","随包模型文件"));
+  for (const [id,name] of modelFiles) {
+    const response = await fetch(modelLink(id));
+    if (!response.ok) throw new Error("无法导出所挂模型："+name);
+    const download = anchor("下载 "+name,await dataURL(await response.blob()));
+    download.download = name;
+    const paragraph = make("p"); paragraph.id = "model-"+id;
+    paragraph.append(download,make("small","SHA-256 · "+id)); main.append(paragraph);
   }
   const bytes = new Blob(["<!doctype html>\n",doc.documentElement.outerHTML],{type:"text/html;charset=utf-8"});
   const address = URL.createObjectURL(bytes), a = document.createElement("a");

@@ -6,3 +6,7 @@ assets/handoff.css
 assets/handoff-review.js
 assets/handoff-review.css
 assets/handoff-export.js
+assets/handoff-revision.js
+assets/handoff-revision.css
+features/handoff_files.py
+features/handoff_revision.py

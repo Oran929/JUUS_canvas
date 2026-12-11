@@ -107,3 +107,5 @@
   .hf-frame img { max-height: 36dvh; }
   .hf-rows { max-height: 190px; }
 }
+.hf-revision { display:flex; align-items:center; flex-wrap:wrap; gap:6px 10px; }
+.hf-revision span { color:var(--ice-bright); font-size:12px; }

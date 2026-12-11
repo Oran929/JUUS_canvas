@@ -643,20 +643,18 @@ async function createNewProject(name) {
   });
 }
 
+function uploadProjectImage(projectId, file) {
+  const stem = file.name.replace(/\.[^.]+$/, "");
+  return request("/api/projects/upload?projectId=" + encodeURIComponent(projectId), {
+    method: "POST", headers: { "Content-Type": file.type || "image/png", "X-Node-Name": encodeURIComponent(stem) }, body: file
+  });
+}
 async function uploadCanvasImage(file) {
   if (!file || !draft.projectId) return;
   const owner = draft;
   const projectName = state.project;
-  const stem = file.name.replace(/\.[^.]+$/, "");
   try {
-    const node = await request("/api/projects/upload?projectId=" + encodeURIComponent(owner.projectId), {
-      method: "POST",
-      headers: {
-        "Content-Type": file.type || "image/png",
-        "X-Node-Name": encodeURIComponent(stem)
-      },
-      body: file
-    });
+    const node = await uploadProjectImage(owner.projectId, file);
     await refresh();
     if (owner.sketch) owner.sketchesByBase[owner.baseId] = owner.sketch;
     owner.baseId = node.id;
@@ -1262,6 +1260,13 @@ function openHandoff(nodeId, markId) {
     if (state.projectId !== projectId || !nodeFor(nodeId)) throw new Error("工程已切换，请在原工程重新打开交接。");
     return nodeFor(nodeId);
   }
+  const getMark = id => current().handoffMarks?.find(mark => mark.id === id);
+  const modelLink = id => "/api/handoff/models/" + encodeURIComponent(projectId) + "/" + encodeURIComponent(id);
+  function plainMark(mark) {
+    if (!mark) return null;
+    const {review, ...fields} = mark;
+    return fields;
+  }
   async function persist(path, fields) {
     current();
     const result = await post(path, { projectId, nodeId, ...fields });
@@ -1275,13 +1280,32 @@ function openHandoff(nodeId, markId) {
     }
     return result;
   }
-  window.CanvasHandoff.open({projectId, node, nodes:state.nodes, markId, link,
-    save: (mark, previousMark) => persist("/api/handoff/mark", {mark, previousMark}),
-    remove: (id, previousMark) => persist("/api/handoff/mark", {remove:true, id, previousMark}),
+  window.CanvasHandoff.open({projectId, node, nodes:state.nodes, markId, link, modelLink, getMark,
+    getNodes: () => { current(); return state.nodes; },
+    reloadMark: async id => { await refresh(); return getMark(id); },
+    uploadReviewImage: async file => {
+      current();
+      const image = await uploadProjectImage(projectId,file);
+      await refresh();
+      current();
+      return image;
+    },
+    uploadReviewModel: async file => {
+      current();
+      return request("/api/handoff/models?projectId=" + encodeURIComponent(projectId), {
+        method:"POST", headers:{"Content-Type":"application/octet-stream", "X-Model-Name":encodeURIComponent(file.name)}, body:file
+      });
+    },
+    updateReview: (id, action, previousReview, requestId = crypto.randomUUID()) => persist("/api/handoff/review", {
+      ...action, id, expectedVersion:previousReview?.version || 0, requestId
+    }),
+    save: (mark, previousMark) => persist("/api/handoff/mark", {mark:plainMark(mark), previousMark:plainMark(previousMark)}),
+    remove: (id, previousMark) => persist("/api/handoff/mark", {remove:true, id, previousMark:plainMark(previousMark),
+      previousReviewVersion:previousMark?.review?.version || 0}),
     reviewViews: () => window.HandoffReview.open({node:current(), nodes:state.nodes,
       save:(view, frame, previousFrame) => persist("/api/handoff/view", {view, frame, previousFrame})}),
     exportPackage: () => window.exportCanvasHandoff({project:state.project, projectId, node:current(),
-      nodes:state.nodes, finalId:state.finalId, link})
+      nodes:state.nodes, finalId:state.finalId, link, modelLink})
   });
 }
 window.openHandoffMark = openHandoff;

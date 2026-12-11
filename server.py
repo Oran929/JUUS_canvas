@@ -24,12 +24,13 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 import agy_provider
 import codex_provider
 import variant_plan
+from features import handoff_files, handoff_revision
 from features.sketch import render_sketch
 
 if os.name == "nt":
@@ -445,6 +446,35 @@ class Canvas:
             raise RequestError(400, "请指定标注所在的图片版本。")
         return self.node(node_id)
 
+    def store_handoff_marks(self, node, marks):
+        nodes = [dict(n, handoffMarks=marks) if n is node else n for n in self.state["nodes"]]
+        self.save(dict(self.state, nodes=nodes))
+
+    def set_handoff_review(self, form):
+        key = handoff_mark_id(form.get("id"))
+        with self.access():
+            node = self.handoff_node(form)
+            marks = node.get("handoffMarks", [])
+            mark = next((item for item in marks if item["id"] == key), None)
+            if mark is None:
+                raise RequestError(404, "找不到要添加改法的问题标注。")
+            if mark["kind"] != "question":
+                raise RequestError(400, "请在问题标注上添加改法。")
+            baseline = {k: mark[k] for k in ("x", "y", "view", "title")}
+            baseline["nodeId"] = mark.get("sourceNodeId", node["id"])
+            previous = mark.get("review")
+            try:
+                review = handoff_revision.apply(
+                    previous, form, baseline=baseline, node=self.node, box=self.box,
+                    model_file=lambda file_id: handoff_files.model_info(self.directory, file_id), at=now())
+            except handoff_revision.ReviewError as error:
+                raise RequestError(error.status, str(error)) from error
+            if review is not previous:
+                changed = dict(mark, review=review, status=handoff_revision.status(review))
+                marks = [changed if item is mark else item for item in marks]
+                self.store_handoff_marks(node, marks)
+            return {"projectId": self.project_id, "nodeId": node["id"], "handoffMarks": marks}
+
     def set_handoff_mark(self, form):
         if form.get("remove") is True:
             key = handoff_mark_id(form.get("id"))
@@ -459,8 +489,24 @@ class Canvas:
                 self.node(mark["sourceNodeId"])
             marks = node.get("handoffMarks", [])
             current = next((item for item in marks if item["id"] == key), None)
+            previous = form.get("previousMark")
+            if current and current.get("review"):
+                review = current["review"]
+                if mark is None:
+                    version = form.get("previousReviewVersion")
+                    if version is None and isinstance(previous, dict) and isinstance(previous.get("review"), dict):
+                        version = previous["review"].get("version")
+                    if type(version) is not int or version != review["version"]:
+                        raise RequestError(409, "问题的改法记录已变动，请重新查看后再删除。")
+                else:
+                    if mark["kind"] != "question":
+                        raise RequestError(409, "已有改法的问题不能改为尺寸标注。")
+                    mark = dict(mark, review=review, status=handoff_revision.status(review))
+                # Note edits can run alongside a review edit. The review owns status.
+                if isinstance(previous, dict):
+                    previous = dict(previous, review=review, status=current["status"])
             if current != mark:
-                if "previousMark" in form and current != form["previousMark"]:
+                if "previousMark" in form and current != previous:
                     raise RequestError(409, "此标注已在其他窗口修改，请重新查看后再保存。")
                 if current is None:
                     marks = [*marks, mark]
@@ -468,8 +514,7 @@ class Canvas:
                     marks = [item for item in marks if item["id"] != key]
                 else:
                     marks = [mark if item["id"] == key else item for item in marks]
-                nodes = [dict(n, handoffMarks=marks) if n["id"] == node_id else n for n in self.state["nodes"]]
-                self.save(dict(self.state, nodes=nodes))
+                self.store_handoff_marks(node, marks)
             return {"projectId": self.project_id, "nodeId": node_id, "handoffMarks": marks}
 
     def set_handoff_view(self, form):
@@ -1132,10 +1177,12 @@ class Workspace:
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudioCanvas/1"
 
-    def respond(self, status, data, content_type):
+    def respond(self, status, data, content_type, download_name=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if download_name is not None:
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(download_name, safe=""))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -1191,6 +1238,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(workspace.snapshot())
             if path == "/api/health":
                 return self.json(self.server.identity)
+            model = re.fullmatch(r"/api/handoff/models/([^/]+)/([0-9a-f]{64})", path)
+            if model:
+                owner = workspace.request_project({"projectId": model[1]})
+                with owner.access():
+                    try:
+                        info = handoff_files.model_info(owner.directory, model[2])
+                    except ValueError as error:
+                        raise RequestError(404, str(error)) from error
+                    data = (handoff_files.model_folder(owner.directory, model[2]) / "model").read_bytes()
+                if hashlib.sha256(data).hexdigest() != info["sha256"]:
+                    raise RequestError(409, "模型文件与回传时的校验值不符。")
+                return self.respond(200, data, "application/octet-stream", info["name"])
             if path.startswith("/images/"):
                 file = workspace.image_path(path[8:])
             else:
@@ -1219,6 +1278,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/handoff/mark":
             form = self.form()
             return self.json(workspace.request_project(form).set_handoff_mark(form))
+        if path == "/api/handoff/review":
+            form = self.form()
+            return self.json(workspace.request_project(form).set_handoff_review(form))
         if path == "/api/handoff/view":
             form = self.form()
             return self.json(workspace.request_project(form).set_handoff_view(form))
@@ -1234,6 +1296,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(workspace.switch_project(self.form()))
         if path == "/api/projects/delete":
             return self.json(workspace.delete_project(self.form()))
+        if path == "/api/handoff/models":
+            query = parse_qs(address.query)
+            owner = workspace.request_project({"projectId": query.get("projectId", [""])[0]})
+            name = unquote(self.headers.get("X-Model-Name", ""))
+            data = self.body(handoff_files.MAX_MODEL_SIZE)
+            with owner.access():
+                try:
+                    info = handoff_files.store_model(owner.directory, name, data)
+                except ValueError as error:
+                    raise RequestError(400, str(error)) from error
+            return self.json(info, 201)
         if path == "/api/projects/upload":
             query = parse_qs(address.query, keep_blank_values=True)
             if "projectId" in query:

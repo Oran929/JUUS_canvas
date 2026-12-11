@@ -25,6 +25,7 @@
     for (const node of options.nodes || []) if (node.url) nodes.set(node.id, node);
     let source = owner;
     let marks = (owner.handoffMarks || []).slice();
+    let revisionDialog = null;
     let draft = null;
     let dirty = false;
     let busy = false;
@@ -55,6 +56,10 @@
             <form class="hf-form" data-hf="form" hidden>
               <fieldset>
                 <legend data-hf="editorTitle">新标注</legend>
+                <div class="hf-revision" data-hf="revision-row" hidden>
+                  <button type="button" class="btn glass-pill-btn" data-hf="revision">添加改法</button>
+                  <span data-hf="revision-state"></span>
+                </div>
                 <div class="hf-pair">
                   <label>类型<select data-hf="kind"><option value="question">问题</option><option value="dimension">尺寸</option></select></label>
                   <label>状态<select data-hf="status"><option value="pending">待核对</option><option value="confirmed">已确认</option></select></label>
@@ -137,6 +142,15 @@
     function refreshEditor() {
       const saved = marks.some(mark => mark.id === draft.id);
       const dimension = draft.kind === "dimension";
+      const hasReview = !!draft.review;
+      const launch = get("revision");
+      get("revision-row").hidden = dimension || !saved || !options.updateReview;
+      launch.disabled = dirty || busy;
+      launch.textContent = hasReview ? "对比改法与复核" : "添加改法";
+      get("revision-state").textContent = window.HandoffRevision?.stage(draft.review) || "";
+      get("kind").disabled = hasReview;
+      get("status").disabled = hasReview;
+      get("status").title = hasReview ? "状态随方案选择和复核结果更新" : "";
       get("editorTitle").textContent = saved ? "编辑标注" : "新标注";
       get("dimension").hidden = !dimension;
       get("value").disabled = !dimension;
@@ -171,7 +185,8 @@
     }
 
     function summary(mark) {
-      if (mark.kind === "question") return mark.status === "confirmed" ? "已确认问题" : "待核对问题";
+      if (mark.kind === "question")
+        return window.HandoffRevision?.stage(mark.review) || (mark.status === "confirmed" ? "已确认问题" : "待核对问题");
       const size = mark.value == null ? "待测" : mark.value + " mm";
       return size + " · " + (mark.status === "confirmed" ? "已确认" : "待核对");
     }
@@ -332,6 +347,44 @@
     get("start").onclick = () => pick("start");
     get("end").onclick = () => pick("end");
     get("cancel").onclick = () => { resetEditor(); render(); message(""); };
+    function receiveReview(id, updated) {
+      const index = marks.findIndex(item => item.id === id);
+      if (index < 0 || !updated) throw Error("这条问题已移除。");
+      marks[index] = updated;
+      if (draft?.id === id) {
+        draft = { ...updated };
+        showEditor();
+      }
+      render();
+      return updated;
+    }
+    function addSource(node) {
+      nodes.set(node.id,node);
+      if (![...get("source").options].some(o => o.value === node.id)) get("source").add(new Option(node.label,node.id));
+      return node;
+    }
+    get("revision").onclick = () => {
+      if (!canLeaveDraft() || !draft || draft.kind !== "question") return;
+      const id = draft.id;
+      for (const n of options.getNodes?.() || []) addSource(n);
+      revisionDialog = window.HandoffRevision.open({
+        owner, mark: draft, nodes, getNodes: options.getNodes,
+        uploadImage: options.uploadReviewImage && (async file => addSource(await options.uploadReviewImage(file))),
+        uploadModel: options.uploadReviewModel, modelLink: options.modelLink,
+        reload: options.reloadMark && (async () => {
+          const latest = await options.reloadMark(id);
+          for (const n of options.getNodes?.() || []) addSource(n);
+          return receiveReview(id,latest);
+        }),
+        update: async (action, previousReview, requestId) => {
+          const res = await options.updateReview(id, action, previousReview, requestId);
+          if (!dialog.isConnected) throw Error("原工程已经关闭。");
+          if (!Array.isArray(res.handoffMarks)) throw Error("无法读取保存后的问题。");
+          marks = res.handoffMarks.slice();
+          return receiveReview(id,marks.find(item => item.id === id));
+        }
+      }, !draft.review);
+    };
     get("copy").onclick = async () => {
       const url = options.link(draft.id);
       try { await navigator.clipboard.writeText(url); message("已复制此标注的本机链接。"); }
@@ -396,7 +449,11 @@
     get("export").onclick = () => runAction(options.exportPackage);
     get("close").onclick = () => { if (!busy) dialog.close(); };
     dialog.oncancel = event => { if (busy) event.preventDefault(); };
-    dialog.addEventListener("close", () => { dialog.remove(); if (active === dialog) active = null; });
+    dialog.addEventListener("close", () => {
+      if (revisionDialog?.open) revisionDialog.close();
+      dialog.remove();
+      if (active === dialog) active = null;
+    });
     image.onerror = () => message("无法打开这张标注底图。", true);
     dialog.querySelector("h2").textContent = owner.label + " · 建模交接";
     for (const node of nodes.values()) get("source").add(new Option(node.label, node.id));
