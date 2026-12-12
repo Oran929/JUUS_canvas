@@ -416,6 +416,12 @@
   outline: 2px solid var(--sb-ice);
 }
 
+.sb-delete:hover,
+.sb-delete:focus-visible {
+  color: var(--danger);
+  background: var(--danger-bg);
+}
+
 .sb-control.is-current {
   color: var(--sb-ice);
 }

@@ -82,7 +82,7 @@ try {
 
 const sending = new Set();
 const sendErrors = {};
-let state = { projectId: "default", project: "正在打开…", projects: [], nodes: [], tasks: [], finalId: null, turns: [], providers: {} };
+let state = { projectId: "default", project: "正在打开…", projects: [], nodes: [], deletedNodes: {}, tasks: [], finalId: null, turns: [], providers: {} };
 let mode = "select", activeTask = null, online = false;
 let renamingProject = false, projectMenuOpen = false, agentMenuOpen = false;
 let logSignature = "", logAgent = null;
@@ -96,7 +96,7 @@ const taskFor = (id) => state.tasks.find(item => item.id === id);
 const directionTitles = new Map();
 const isDefaultOriginal = node => node && node.source === "原稿" && !node.parentId && !!names[node.id];
 const nameFor = node => node.variantTitle || directionTitles.get(node.id) || (isDefaultOriginal(node) ? names[node.id] : "") || node.source || "改图版本";
-const nodeLabel = id => id ? (nodeFor(id)?.label || "—") : "无底稿";
+const nodeLabel = id => id ? (nodeFor(id)?.label || state.deletedNodes[id]?.label || "—") : "无底稿";
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 
 // Initialize pure-black ambient dithered marine-creature canvas
@@ -272,6 +272,7 @@ function updateSketch(strokes) {
 }
 
 const board = new window.StudioBoard($("stage"), {
+  onDelete: deleteNode,
   onBase(id) {
     if (!nodeFor(id)) return;
     selectBase(id); mode = "select"; activeTask = null; clearCanvasLink();
@@ -542,7 +543,7 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
   const projectId = next.projectId || "default";
   const switched = projectId !== previous.projectId;
   if (switched && renamingProject) finishProjectRename(false);
-  state = { ...next, projectId, turns: next.turns || [], providers: next.providers || {}, projects: next.projects || [] };
+  state = { ...next, projectId, deletedNodes: next.deletedNodes || {}, turns: next.turns || [], providers: next.providers || {}, projects: next.projects || [] };
   if (state.projects.length) {
     for (const item of previous.projects) {
       if (state.projects.some(project => project.id === item.id)) continue;
@@ -574,16 +575,32 @@ function applyProjectSnapshot(next, { resetView = false } = {}) {
     activeTask = null; mode = "select"; logSignature = ""; ++composeEpoch;
     for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   }
-  if (!nodeFor(draft.baseId)) {
-    selectBase(state.nodes[0]?.id || null);
+  let draftChanged = false;
+  if ((draft.baseId || state.nodes.length) && !nodeFor(draft.baseId)) {
+    const removed = state.deletedNodes[draft.baseId];
+    const child = removed && !switched && previous.nodes.find(n => n.parentId === removed.id && nodeFor(n.id));
+    selectBase(removed?.parentId || child?.id || state.nodes[0]?.id || null);
+    if (removed) mode = "select";
     activeTask = null;
     logSignature = "";
-    saveDraft();
+    draftChanged = true;
+  }
+  for (const id of Object.keys(draft.sketchesByBase)) {
+    if (state.deletedNodes[id]) {
+      delete draft.sketchesByBase[id];
+      draftChanged = true;
+    }
   }
   if (draft.references.some(ref => !nodeFor(ref.nodeId))) {
     draft.references = draft.references.filter(ref => nodeFor(ref.nodeId));
-    saveDraft();
+    draftChanged = true;
   }
+  if (draftChanged) saveDraft();
+  if (editReference && !draft.references.includes(editReference)) $("composeDialog").close();
+  const linkedNode = new URLSearchParams(location.hash.slice(1));
+  const linkedId = linkedNode.get("node");
+  if (!switched && linkedNode.get("project") === projectId && state.deletedNodes[linkedId] &&
+      previous.nodes.some(n => n.id === linkedId)) clearCanvasLink();
   if (switched || resetView) {
     board.autoFit = true;
     board.comparison = null;
@@ -631,6 +648,27 @@ function deleteProject(item) {
     if (previousId !== next.projectId) clearCanvasLink();
     notify("已删除项目「" + item.name + "」");
   }, { resetView: false });
+}
+
+async function deleteNode(nodeId) {
+  const node = nodeFor(nodeId);
+  if (!node) return;
+  const projectId = state.projectId;
+  const children = state.nodes.filter(child => child.parentId === nodeId);
+  const parent = nodeFor(node.parentId);
+  const effect = children.length
+    ? children.length + " 张下级图卡会" + (parent ? "直接连回 " + parent.label : "成为顶层图卡") + "。"
+    : "这张设计将从画布移除。";
+  if (!window.confirm("删除图卡 " + node.label + "？\n" + effect)) return;
+  try {
+    await post("/api/nodes/delete", { projectId, nodeId });
+    if (state.projectId !== projectId) return;
+    renderedCounter = ++readCounter;
+    await refresh();
+    if (state.projectId === projectId) notify("已删除图卡 " + node.label + "。");
+  } catch (error) {
+    if (state.projectId === projectId) notify(error.message);
+  }
 }
 
 async function createNewProject(name) {
@@ -718,7 +756,8 @@ async function refresh() {
       if (linkedProject && linkedProject !== next.projectId && previous.projectId === linkedProject) clearCanvasLink();
       for (const task of next.tasks) {
         if (task.status === "completed" && previous.tasks.some(t => t.id === task.id && t.status === "pending")) {
-          notify("版本 " + nodeLabel(task.resultId) + " 已接到 " + nodeLabel(task.baseId) + " 下方。");
+          const result = nodeFor(task.resultId);
+          if (result) notify("版本 " + result.label + (result.parentId ? " 已接到 " + nodeLabel(result.parentId) + " 下方。" : " 已加入画布。"));
         }
       }
     }
@@ -784,7 +823,8 @@ function renderTask() {
   content.append(element("p", referenceSummary(task) || (task.sketch ? "底稿与手绘" : "仅用底稿"), "meta-line"), element("div", task.instruction, "task-brief"));
   if (task.sketch) content.append(button("查看底稿手绘", "link-button", () => previewSketch(task.sketch)));
   if (task.status === "completed") {
-    content.append(button("定位结果 " + nodeLabel(task.resultId), "primary", () => { $("taskDialog").close(); focusNode(task.resultId); }));
+    if (state.deletedNodes[task.resultId]) content.append(element("p", "结果 " + nodeLabel(task.resultId) + " 已从画布删除。", "subtle"));
+    else content.append(button("定位结果 " + nodeLabel(task.resultId), "primary", () => { $("taskDialog").close(); focusNode(task.resultId); }));
     return;
   }
   if (task.status !== "pending") return;
@@ -855,7 +895,7 @@ function openRequestedComparison() {
   if (!requestedCompare || !online) return;
   const turn = state.turns.find(t => t.id === requestedCompare);
   requestedCompare = null;
-  if (!turn || StudioBoard.directionsFor(turn).length < 2) {
+  if (!turn || StudioBoard.directionsFor(turn).filter(v => !state.deletedNodes[v.resultId]).length < 2) {
     notify("这个链接指向的方向组尚不可用。");
     return;
   }
@@ -882,6 +922,10 @@ async function openCanvasLocation() {
   } else {
     await changeProject("/api/projects/switch", { projectId }, () => {
       if (location.hash !== hash) return;
+      if (state.deletedNodes[nodeId]) {
+        clearCanvasLink();
+        return notify("图卡 " + nodeLabel(nodeId) + " 已从画布删除。");
+      }
       if (!nodeFor(nodeId)) return notify("在这个项目中找不到链接指向的版本。");
       if (!markId) {
         for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
@@ -904,9 +948,10 @@ function renderTurnResults(section, turn, directions) {
   const many = directions.length > 1;
   if (many) {
     const group = element("div", undefined, "chat-directions");
-    const ready = directions.filter(v => nodeFor(v.resultId)).length;
-    group.append(element("strong", "方向对比 · " + ready + "/" + directions.length + " 已回填"),
-      button("画布并排看 ↗", "link-button", () => compareTurn(turn)));
+    const ready = directions.filter(v => nodeFor(v.resultId) || state.deletedNodes[v.resultId]).length;
+    group.append(element("strong", "方向对比 · " + ready + "/" + directions.length + " 已回填"));
+    if (directions.filter(v => !state.deletedNodes[v.resultId]).length > 1)
+      group.append(button("画布并排看 ↗", "link-button", () => compareTurn(turn)));
     section.append(group);
   }
   let grid = null;
@@ -915,7 +960,9 @@ function renderTurnResults(section, turn, directions) {
     const title = direction.title || result?.variantTitle || (many ? "方向 " + (i + 1) : "");
     if (!result) {
       const row = element("div", undefined, "chat-direction-state" + (direction.status === "error" ? " is-error" : ""));
-      row.append(element("strong", title || "改图"), element("span", StudioBoard.progressLabel(direction.status)));
+      const removed = state.deletedNodes[direction.resultId];
+      row.append(element("strong", title || removed?.label || "改图"),
+        element("span", removed ? "已从画布删除" : StudioBoard.progressLabel(direction.status)));
       if (direction.error) row.append(element("small", direction.error));
       section.append(row);
       return;
@@ -937,7 +984,7 @@ function renderTurnResults(section, turn, directions) {
 }
 
 function previewSketch(sketch) {
-  const node = nodeFor(sketch?.nodeId);
+  const node = nodeFor(sketch?.nodeId) || state.deletedNodes[sketch?.nodeId];
   if (!node) return;
   const img = element("img");
   img.alt = "底稿 " + node.label;
@@ -1263,6 +1310,10 @@ function openHandoff(nodeId, markId, sampleId) {
   }
   const getMark = id => current().handoffMarks?.find(mark => mark.id === id);
   const modelLink = id => "/api/handoff/models/" + encodeURIComponent(projectId) + "/" + encodeURIComponent(id);
+  function sourceImages() {
+    const archived = Object.values(state.deletedNodes).map(image => ({ ...image, label: image.label + "（已移出画布）" }));
+    return [...state.nodes, ...archived];
+  }
   function plainMark(mark) {
     if (!mark) return null;
     const {review, ...fields} = mark;
@@ -1283,10 +1334,10 @@ function openHandoff(nodeId, markId, sampleId) {
   }
   function exportPackage(sampleTarget) {
     return window.exportCanvasHandoff({project:state.project, projectId, node:current(),
-      nodes:state.nodes, finalId:state.finalId, link, modelLink, sampleTarget});
+      nodes:sourceImages(), finalId:state.finalId, link, modelLink, sampleTarget});
   }
-  window.CanvasHandoff.open({projectId, node, nodes:state.nodes, markId, sampleId, link, modelLink, getMark,
-    getNodes: () => { current(); return state.nodes; },
+  window.CanvasHandoff.open({projectId, node, nodes:sourceImages(), markId, sampleId, link, modelLink, getMark,
+    getNodes: () => { current(); return sourceImages(); },
     reloadMark: async id => { await refresh(); return getMark(id); },
     uploadReviewImage: async file => {
       current();
@@ -1307,7 +1358,7 @@ function openHandoff(nodeId, markId, sampleId) {
     save: (mark, previousMark) => persist("/api/handoff/mark", {mark:plainMark(mark), previousMark:plainMark(previousMark)}),
     remove: (id, previousMark) => persist("/api/handoff/mark", {remove:true, id, previousMark:plainMark(previousMark),
       previousReviewVersion:previousMark?.review?.version || 0}),
-    reviewViews: () => window.HandoffReview.open({node:current(), nodes:state.nodes,
+    reviewViews: () => window.HandoffReview.open({node:current(), nodes:sourceImages(),
       save:(view, frame, previousFrame) => persist("/api/handoff/view", {view, frame, previousFrame})}),
     exportPackage: () => exportPackage(),
     exportSample: (markId, submissionId) => exportPackage({markId, submissionId})

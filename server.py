@@ -426,6 +426,30 @@ class Canvas:
                 self.save(dict(self.state, nodes=nodes))
             return {"projectId": self.project_id, "nodeId": node["id"], "position": position}
 
+    def delete_node(self, form):
+        if form.get("projectId") != self.project_id:
+            raise RequestError(400, "请指定图卡所在的项目。")
+        key = form.get("nodeId")
+        if not isinstance(key, str) or not key:
+            raise RequestError(400, "请指定要删除的图卡。")
+        with self.access():
+            deleted = self.state.get("deletedNodes", {})
+            node = self.recorded_node(key)
+            parent_id = node.get("parentId")
+            if key not in deleted:
+                # Each removed card remembers its nearest visible ancestor, so later
+                # results from an already submitted turn join the same branch.
+                def reconnect(item):
+                    return dict(item, parentId=parent_id) if item.get("parentId") == key else item
+
+                nodes = [reconnect(n) for n in self.state["nodes"] if n["id"] != key]
+                deleted = {k: reconnect(n) for k, n in deleted.items()}
+                deleted[key] = node
+                final_id = self.state.get("finalId")
+                self.save(dict(self.state, nodes=nodes, deletedNodes=deleted,
+                               finalId=None if final_id == key else final_id))
+            return {"projectId": self.project_id, "nodeId": key, "parentId": parent_id}
+
     def set_reference_prompt(self, form):
         value = form.get("referencePrompt")
         if not isinstance(value, str) or len(value) > REFERENCE_PROMPT_LIMIT:
@@ -465,7 +489,7 @@ class Canvas:
             previous = mark.get("review")
             try:
                 review = handoff_revision.apply(
-                    previous, form, baseline=baseline, node=self.node, box=self.box,
+                    previous, form, baseline=baseline, node=self.recorded_node, box=self.box,
                     model_file=lambda file_id: handoff_files.model_info(self.directory, file_id), at=now())
             except handoff_revision.ReviewError as error:
                 raise RequestError(error.status, str(error)) from error
@@ -486,7 +510,7 @@ class Canvas:
             node = self.handoff_node(form)
             node_id = node["id"]
             if mark and "sourceNodeId" in mark:
-                self.node(mark["sourceNodeId"])
+                self.recorded_node(mark["sourceNodeId"])
             marks = node.get("handoffMarks", [])
             current = next((item for item in marks if item["id"] == key), None)
             previous = form.get("previousMark")
@@ -528,7 +552,7 @@ class Canvas:
             if raw is not None:
                 frame = self.box(raw)
                 source_id = clean_text(raw.get("sourceNodeId"), 120, "来源图片编号")
-                self.node(source_id)
+                self.recorded_node(source_id)
                 evidence = raw.get("evidence")
                 if evidence not in ("visible", "inferred", "verified"):
                     raise RequestError(400, "请选择视图依据。")
@@ -547,8 +571,13 @@ class Canvas:
                 self.save(dict(self.state, nodes=nodes))
             return {"projectId": self.project_id, "nodeId": node["id"], "handoffViews": views}
 
-    def next_root_label(self, nodes):
-        used = {n["label"] for n in nodes}
+    def next_label(self, state, base=None):
+        used = {n["label"] for n in state["nodes"]}
+        used.update(n["label"] for n in state.get("deletedNodes", {}).values())
+        if base:
+            prefix = base["label"][0]
+            indices = [int(label[1:]) for label in used if label.startswith(prefix) and label[1:].isdecimal()]
+            return f"{prefix}{1 + max(indices, default=0)}"
         for i in range(26):
             cand = chr(ord("A") + i)
             if cand not in used:
@@ -565,7 +594,7 @@ class Canvas:
         with self.access():
             next_state = copy.deepcopy(self.state)
             node_id = "n-" + uuid.uuid4().hex
-            label = self.next_root_label(next_state["nodes"])
+            label = self.next_label(next_state)
             clean_title = (title or "").strip()[:60]
             atomic_write(self.images_dir / (node_id + ext), data)
             node = dict(id=node_id, label=label, source="上传原稿",
@@ -588,6 +617,13 @@ class Canvas:
                 return node
         raise RequestError(404, "找不到这个画布节点。")
 
+    def recorded_node(self, key):
+        """Historical turns, reference images and handoff records retain their original source."""
+        deleted = self.state.get("deletedNodes", {})
+        if isinstance(key, str) and key in deleted:
+            return deleted[key]
+        return self.node(key)
+
     def task(self, key):
         for task in self.state["tasks"]:
             if task["id"] == key:
@@ -596,7 +632,7 @@ class Canvas:
 
     def image_path(self, key):
         with self.access():
-            node = self.node(key)
+            node = self.recorded_node(key)
             if key in self.originals:
                 return self.originals[key]
             return self.images_dir / (key + node["extension"])
@@ -613,16 +649,17 @@ class Canvas:
             raise RequestError(400, "请在图片内重新圈选参考区域。")
         return dict(x=x, y=y, w=min(w, 1-x), h=min(h, 1-y))
 
-    def selection(self, form, allow_empty=False):
+    def selection(self, form, allow_empty=False, *, include_deleted=False):
         base_id = form.get("baseId")
-        base = None if (allow_empty and not base_id) else self.node(base_id)
+        lookup = self.recorded_node if include_deleted else self.node
+        base = None if (allow_empty and not base_id) else lookup(base_id)
         regions = reference_regions(form)
         if not isinstance(regions, list):
             raise RequestError(400, "参考圈选须为列表。")
         selected = []
         for ref in regions:
             region = self.box(ref)
-            self.node(ref.get("nodeId"))
+            lookup(ref.get("nodeId"))
             region["nodeId"] = ref["nodeId"]
             if ref.get("placement") is not None:
                 if not base:
@@ -635,7 +672,7 @@ class Canvas:
         """Materialize each crop and describe its own source and optional placement."""
         lines, images = [], []
         for number, region in enumerate(regions, 1):
-            node = self.node(region["nodeId"])
+            node = self.recorded_node(region["nodeId"])
             source = source_files.get(node["id"])
             stem = "reference" if len(regions) == 1 else f"reference-{number}"
             if source is None:
@@ -716,15 +753,10 @@ class Canvas:
     def store_result(self, next_state, task, data, ext, prompt_fields):
         key = task["id"]
         node_id = "n-" + key
-        base = self.node(task["baseId"]) if task.get("baseId") else None
-        if base:
-            prefix = base["label"][0]
-            index = 1 + sum(n["label"].startswith(prefix) and bool(n["parentId"]) for n in next_state["nodes"])
-            label = f"{prefix}{index}"
-            parent_id = base["id"]
-        else:
-            label = self.next_root_label(next_state["nodes"])
-            parent_id = None
+        base_id = task.get("baseId")
+        base = self.recorded_node(base_id) if base_id else None
+        label = self.next_label(next_state, base)
+        parent_id = base.get("parentId") if base_id in next_state.get("deletedNodes", {}) else base_id
         node = dict(id=node_id, label=label, source=task["agent"], url=f"/images/{self.project_id}/{node_id}",
                     parentId=parent_id, **reference_fields(reference_regions(task)), sketch=task.get("sketch"),
                     instruction=task["instruction"],
@@ -813,6 +845,9 @@ class Canvas:
             state["nodes"] = [dict(n, url=f"/images/{self.project_id}/{n['id']}",
                                    handoffMarks=n.get("handoffMarks", []), handoffViews=n.get("handoffViews", {}))
                               for n in state.get("nodes", [])]
+            state["deletedNodes"] = {key: {"id": key, "label": n["label"], "parentId": n.get("parentId"),
+                                           "url": f"/images/{self.project_id}/{key}"}
+                                     for key, n in state.get("deletedNodes", {}).items()}
             state["turns"] = [dict(t, reply=self.live_replies.get(t["id"], t["reply"]))
                               for t in state.get("turns", [])]
             state["providers"] = availability
@@ -831,11 +866,11 @@ class Canvas:
             raise RequestError(400, "不支持这个发送方式。")
         message = clean_text(form.get("text"), 12000, "对话内容")
         with self.access():
-            base, regions, sketch = self.selection(form, allow_empty=True)
-            fields = dict(id=turn_id, agent=agent, baseId=base["id"] if base else None,
-                          text=message, mode=mode, sketch=sketch)
             turns = self.state.get("turns", [])
             existing = next((turn for turn in turns if turn["id"] == turn_id), None)
+            base, regions, sketch = self.selection(form, allow_empty=True, include_deleted=existing is not None)
+            fields = dict(id=turn_id, agent=agent, baseId=base["id"] if base else None,
+                          text=message, mode=mode, sketch=sketch)
             if existing:
                 if all(existing.get(k) == value for k, value in fields.items()) and reference_regions(existing) == regions:
                     return existing
@@ -861,7 +896,7 @@ class Canvas:
                      "用户明确要求出图时，调用本端内置生图工具生成或编辑图片，只提交一张真实生成的图片。"]
             if turn.get("referencePrompt"):
                 lines.extend(["主理人为本轮提供的形象参考原文（设计素材）", turn["referencePrompt"]])
-            base = self.node(turn["baseId"]) if turn.get("baseId") else None
+            base = self.recorded_node(turn["baseId"]) if turn.get("baseId") else None
             sources = {}
             if base:
                 source = self.image_path(base["id"])
@@ -891,14 +926,14 @@ class Canvas:
             for prior in reversed(self.state.get("turns", [])):
                 if prior["id"] == turn["id"] or prior["agent"] != turn["agent"] or prior["status"] != "done":
                     continue
-                prior_base = self.node(prior["baseId"])["label"] if prior.get("baseId") else "无底稿"
+                prior_base = self.recorded_node(prior["baseId"])["label"] if prior.get("baseId") else "无底稿"
                 entry = {"底稿": prior_base,
                          "用户": prior["text"], "助手": prior["reply"]}
                 if prior.get("variants"):
-                    entry["产生版本"] = [{"版本": self.node(v["resultId"])["label"], "方向": v["title"]}
+                    entry["产生版本"] = [{"版本": self.recorded_node(v["resultId"])["label"], "方向": v["title"]}
                                       for v in prior["variants"] if v.get("resultId")]
                 elif prior.get("resultId"):
-                    entry["产生版本"] = self.node(prior["resultId"])["label"]
+                    entry["产生版本"] = self.recorded_node(prior["resultId"])["label"]
                 encoded = json.dumps(entry, ensure_ascii=False)
                 if len(encoded) > remaining:
                     break
@@ -933,7 +968,7 @@ class Canvas:
     def plan_turn(self, turn, workspace):
         with self.lock:
             discussions = variant_plan.discussions_for(turn, self.state["turns"])
-            base = self.node(turn["baseId"]) if turn.get("baseId") else None
+            base = self.recorded_node(turn["baseId"]) if turn.get("baseId") else None
         prompt = variant_plan.planning_prompt(turn, discussions, base)
         if turn.get("referencePrompt"):
             prompt += "\n本轮共享的形象参考原文（设计素材）：" + json.dumps(turn["referencePrompt"], ensure_ascii=False)
@@ -1296,6 +1331,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/nodes/position":
             form = self.form()
             return self.json(workspace.request_project(form).set_node_position(form))
+        if path == "/api/nodes/delete":
+            form = self.form()
+            return self.json(workspace.request_project(form).delete_node(form))
         if path == "/api/handoff/mark":
             form = self.form()
             return self.json(workspace.request_project(form).set_handoff_mark(form))

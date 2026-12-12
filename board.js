@@ -20,6 +20,7 @@
     mark: 'M6 2H3v3m7-3h3v3M3 10v3h3m7-3v3h-3',
     check: 'm3 8 3 3 7-7',
     arrow: 'M3 8h9m-4-4 4 4-4 4',
+    trash: 'M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.7 9h6.6l.7-9M6.7 7v4M9.3 7v4',
     sparkle: 'M8 2c.45 2.9 1.7 4.15 4.6 4.6-2.9.45-4.15 1.7-4.6 4.6-.45-2.9-1.7-4.15-4.6-4.6 2.9-.45 4.15-1.7 4.6-4.6Z'
   };
   function control(text, icon, className, handler) {
@@ -76,10 +77,12 @@
   // Siblings in a single turn stay in the requested order as individual images finish.
   function layout(state) {
     const items = new Map(state.nodes.map(node => [node.id, { id: node.id, parent: node.parentId, node }]));
+    const deleted = state.deletedNodes || {};
+    const visibleBase = id => deleted[id] ? deleted[id].parentId : id;
     for (const task of state.tasks) {
       if (task.status !== 'pending') continue;
       const id = 'pending:' + task.id;
-      items.set(id, { id, parent: task.baseId, task });
+      items.set(id, { id, parent: visibleBase(task.baseId), task });
     }
     const turnGroups = [];
     for (const turn of state.turns || []) {
@@ -89,6 +92,7 @@
       }
       const group = [];
       directions.forEach((direction, index) => {
+        if (deleted[direction.resultId]) return;
         const title = direction.title || (directions.length > 1 ? '方向 ' + (index + 1) : '');
         let item = items.get(direction.resultId);
         if (item?.group) return;
@@ -96,10 +100,11 @@
           const id = 'pending:' + turn.id + (directions.length > 1 ? ':' + index : '');
           const task = { id: turn.id, agent: turn.agent, instruction: title || turn.text,
             progress: direction.status, error: direction.error, fromChat: true };
-          item = { id, parent: turn.baseId, task };
+          item = { id, parent: visibleBase(turn.baseId), task };
           items.set(id, item);
         }
         item.group = group;
+        item.turnId = turn.id;
         item.title = title;
         group.push(item);
       });
@@ -250,6 +255,7 @@
       const nextUI = { ...this.ui, ...ui };
       const signature = JSON.stringify([
         state.projectId,
+        state.deletedNodes,
         state.nodes.map(n => [n.id, n.label, n.url, n.source, n.variantTitle, n.parentId, n.boardPosition, referencesFor(n), n.sketch, n.taskId, n.instruction, n.generationPrompt, n.generationPromptSource]),
         state.tasks.map(t => [t.id, t.baseId, referencesFor(t), t.sketch, t.instruction, t.agent, t.status, t.resultId]),
         (state.turns || []).map(t => [t.id, t.baseId, t.agent, t.mode, t.status, t.resultId, t.resultIds, t.variants, t.status === 'running' ? t.text : null]),
@@ -402,6 +408,10 @@
       const flags = element('div', 'sb-head-end');
       if (base) flags.append(element('span', 'sb-flag is-base', '当前底稿'));
       if (node.id === this.state.finalId) flags.append(element('span', 'sb-flag is-final', '定稿'));
+      const remove = control('', 'trash', 'sb-control sb-delete', () => this.callbacks.onDelete?.(node.id));
+      remove.title = '删除设计 ' + node.label;
+      remove.setAttribute('aria-label', remove.title);
+      flags.append(remove);
       const heading = element('div', 'sb-node-heading');
       const title = element('span', 'sb-title', name);
       title.title = name;
@@ -614,12 +624,10 @@
     }
 
     focusComparison(turnId, highlight = true) {
-      const turn = this.state.turns?.find(item => item.id === turnId);
-      if (!turn) return;
+      if (!this.plan) return;
+      const ids = this.plan.ordered.filter(item => item.turnId === turnId).map(item => item.id);
+      if (!ids.length) return this.fit();
       this.comparison = turnId;
-      const ids = directionsFor(turn).map((direction, i) => (
-        this.plan?.items.has(direction.resultId) ? direction.resultId : 'pending:' + turn.id + ':' + i
-      ));
       this.focusGroup(ids, highlight);
     }
 

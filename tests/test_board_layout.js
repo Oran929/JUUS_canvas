@@ -113,3 +113,27 @@ test("concurrent agents keep request order when the later turn finishes first", 
     turns.forEach((turn, j) => assert.deepEqual(at(after, turn.resultId || "pending:" + turn.id), slots[j]));
   }
 });
+
+test("deleted single and batch results leave only live cards and unfinished work on the board", () => {
+  const state = {
+    nodes: [image("A"), image("A2", "A"), image("A4", "A")],
+    deletedNodes: {
+      A1: { id: "A1", parentId: "A" },
+      A3: { id: "A3", parentId: "A" }
+    },
+    tasks: [{ id: "manual", status: "pending", baseId: "A1" }],
+    turns: [
+      { id: "collage", status: "done", baseId: "A", resultId: "A1" },
+      { id: "directions", status: "running", baseId: "A1", variants: [
+        { status: "done", resultId: "A2" },
+        { status: "done", resultId: "A3" },
+        { status: "done", resultId: "A4" },
+        { status: "running" }
+      ] }
+    ]
+  };
+  const { items } = layout(state);
+  assert.deepEqual(new Set(items.keys()), new Set(["A", "A2", "A4", "pending:manual", "pending:directions:3"]));
+  for (const id of ["A2", "A4", "pending:manual", "pending:directions:3"]) assert.equal(items.get(id).parent, "A");
+  assert.equal(items.get("A4").title, "方向 3");
+});
