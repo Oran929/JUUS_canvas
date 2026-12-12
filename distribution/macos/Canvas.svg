@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="rim" x2=".18" y2="1">
+      <stop stop-color="#7696b4"/><stop offset=".3" stop-color="#314961"/><stop offset="1" stop-color="#1d314a"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".34" cy=".09" r=".92">
+      <stop stop-color="#293f57"/><stop offset=".62" stop-color="#0b192c"/><stop offset="1" stop-color="#050911"/>
+    </radialGradient>
+    <linearGradient id="light" x2=".75" y2="1">
+      <stop stop-color="#efffff"/><stop offset=".48" stop-color="#96ecff"/><stop offset="1" stop-color="#3496ed"/>
+    </linearGradient>
+    <linearGradient id="edge" x1=".85" y1=".2" x2=".21" y2="1">
+      <stop stop-color="#b8feff"/><stop offset=".5" stop-color="#39bffa"/><stop offset="1" stop-color="#1e63cd"/>
+    </linearGradient>
+    <radialGradient id="glow"><stop stop-color="#44bfff" stop-opacity=".35"/><stop offset="1" stop-color="#068dff" stop-opacity="0"/></radialGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="188" fill="url(#glass)" stroke="url(#rim)" stroke-width="8"/>
+  <circle cx="512" cy="540" r="406" fill="url(#glow)"/>
+  <path fill="url(#edge)" d="M237 520 497 247Q512 231 527 247L787 520Q805 540 787 560L527 823Q512 839 497 823L237 560Q219 540 237 520Z"/>
+  <path fill="url(#light)" d="M237 478 497 215Q512 199 527 215L787 478Q805 498 787 518L527 781Q512 797 497 781L237 518Q219 498 237 478Z"/>
+  <path fill="#0c223d" d="M332 498 512 316 692 498 512 680Z"/>
+  <path fill="url(#edge)" d="M512 316 692 498 660 530 512 380 364 530 332 498Z"/>
+  <path fill="url(#light)" d="M435 510 512 431 589 510 512 589Z"/>
+  <path fill="#eeffff" d="M512 431 589 510H435Z"/>
+</svg>

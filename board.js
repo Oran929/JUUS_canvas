@@ -2,6 +2,8 @@
   'use strict';
 
   const CARD = { width: 286, height: 366, taskHeight: 104, promptGap: 14, promptHeight: 150, gapX: 54, gapY: 76 };
+  const MODEL = { width: 320, height: 360 };
+  const modelKey = id => 'model:' + id;
   const NS = 'http://www.w3.org/2000/svg';
   const clamp = (n, min, max) => Math.min(max, Math.max(min, n));
   const element = (tag, cls, text) => {
@@ -87,7 +89,7 @@
     const turnGroups = [];
     for (const turn of state.turns || []) {
       const directions = directionsFor(turn);
-      if (!directions.length && turn.status === 'running' && turn.mode === 'image') {
+      if (!directions.length && turn.status === 'running' && (turn.mode === 'image' || turn.imageBrief)) {
         directions.push({ status: 'running' });
       }
       const group = [];
@@ -98,7 +100,7 @@
         if (item?.group) return;
         if (!item) {
           const id = 'pending:' + turn.id + (directions.length > 1 ? ':' + index : '');
-          const task = { id: turn.id, agent: turn.agent, instruction: title || turn.text,
+          const task = { id: turn.id, agent: turn.activeAgent || turn.imageAgent || turn.agent, instruction: title || turn.text,
             progress: direction.status, error: direction.error, fromChat: true };
           item = { id, parent: visibleBase(turn.baseId), task };
           items.set(id, item);
@@ -132,10 +134,23 @@
       if (index === -1) occupied.push(item);
       else occupied.splice(index, 0, item);
     }
+    // A model is independent of the image version tree. Honor explicit drops
+    // immediately, then fill free space around the finished image layout.
+    const models = (state.models || []).map(model => {
+      const item = { id: modelKey(model.id), model, ...MODEL, reservedHeight: MODEL.height };
+      items.set(item.id, item);
+      if (model.boardPosition) {
+        item.x = model.boardPosition.x;
+        item.y = model.boardPosition.y;
+        reserve(item);
+      }
+      return item;
+    });
     for (const item of ordered) {
       const parent = items.get(item.parent);
       item.offsetX = nextOffset.get(parent) || 0;
       nextOffset.set(parent, item.offsetX + step);
+      item.width = CARD.width;
       item.height = item.node ? CARD.height : CARD.taskHeight;
       if (item.node?.generationPrompt) item.height += CARD.promptGap + CARD.promptHeight;
       // Pending cards need room for both the result and its prompt on arrival.
@@ -146,14 +161,15 @@
         reserve(item);
       }
     }
-    function freeX(x, y, height, row) {
-      const width = step * (row?.length ?? 1);
+    function freeX(x, y, height, row, width = CARD.width) {
+      const span = row ? step * row.length : width + CARD.gapX;
       for (const other of occupied) {
-        if (other.x >= x + width) break;
+        if (other.x >= x + span) break;
         if (row && other.group === row) continue;
-        if (other.x + step <= x || other.y + other.reservedHeight + CARD.gapY <= y ||
+        const after = other.x + other.width + CARD.gapX;
+        if (after <= x || other.y + other.reservedHeight + CARD.gapY <= y ||
             y + height + CARD.gapY <= other.y) continue;
-        x = other.x + step;
+        x = after;
       }
       return x;
     }
@@ -184,13 +200,23 @@
       }
     }
     for (const item of ordered) place(item);
+    for (const item of models) {
+      if (item.x == null) {
+        const parent = items.get(modelKey(item.model.parentModelId));
+        const source = parent?.x != null ? parent : items.get(item.model.sourceNodeId);
+        item.y = source?.y ?? 0;
+        item.x = freeX(source ? source.x + source.width + CARD.gapX : 0, item.y, item.height, null, item.width);
+        reserve(item);
+      }
+      ordered.push(item);
+    }
     return { items, ordered };
   }
 
   function boundsFor(items) {
     if (!items.length) return { left: 0, top: 0, width: CARD.width, height: CARD.height };
     const left = Math.min(...items.map(item => item.x)), top = Math.min(...items.map(item => item.y));
-    const right = Math.max(...items.map(item => item.x + CARD.width)), bottom = Math.max(...items.map(item => item.y + item.height));
+    const right = Math.max(...items.map(item => item.x + item.width)), bottom = Math.max(...items.map(item => item.y + item.height));
     return { left, top, width: right - left, height: bottom - top };
   }
 
@@ -256,9 +282,10 @@
       const signature = JSON.stringify([
         state.projectId,
         state.deletedNodes,
+        state.models,
         state.nodes.map(n => [n.id, n.label, n.url, n.source, n.variantTitle, n.parentId, n.boardPosition, referencesFor(n), n.sketch, n.taskId, n.instruction, n.generationPrompt, n.generationPromptSource]),
         state.tasks.map(t => [t.id, t.baseId, referencesFor(t), t.sketch, t.instruction, t.agent, t.status, t.resultId]),
-        (state.turns || []).map(t => [t.id, t.baseId, t.agent, t.mode, t.status, t.resultId, t.resultIds, t.variants, t.status === 'running' ? t.text : null]),
+        (state.turns || []).map(t => [t.id, t.baseId, t.agent, t.imageAgent, t.activeAgent, t.mode, t.status, t.resultId, t.resultIds, t.variants, t.status === 'running' ? t.text : null]),
         state.finalId, nextUI.baseId, nextUI.references, nextUI.sketch, nextUI.taskId, nextUI.mode
       ]);
       if (nextUI.mode !== this.ui.mode || nextUI.baseId !== this.ui.baseId || state.projectId !== this.state.projectId) this.resetGesture();
@@ -274,18 +301,28 @@
     render() {
       this.plan = StudioBoard.layout(this.state);
       // A new result may arrive while another image is still under the pointer.
+      if (this.gesture?.modelId && !this.plan.items.has(this.gesture.nodeId)) this.resetGesture(false);
       const dragged = this.gesture?.type === 'move' && this.plan.items.get(this.gesture.nodeId);
       if (dragged) Object.assign(dragged, this.gesture.position);
       this.frames.clear();
-      for (const card of this.cards.values()) card.remove();
-      this.cards.clear();
+      // Preserve the model viewer, camera and in-progress annotations during
+      // background updates. Release its resources when it leaves the project.
+      const sameProject = this.cardProject === this.state.projectId;
+      for (const [id, card] of this.cards) {
+        if (card.dataset.modelId) {
+          if (sameProject && this.plan.items.get(id)?.model) continue;
+          this.callbacks.removeModel?.(card);
+        }
+        card.remove();
+        this.cards.delete(id);
+      }
       // Keep prompt fields mounted while other versions refresh, including their native text selection.
       for (const [id, prompt] of this.prompts) {
-        if (this.plan.items.get(id)?.node?.generationPrompt && this.promptProject === this.state.projectId) continue;
+        if (this.plan.items.get(id)?.node?.generationPrompt && sameProject) continue;
         prompt.remove();
         this.prompts.delete(id);
       }
-      this.promptProject = this.state.projectId;
+      this.cardProject = this.state.projectId;
       const selectedTask = this.state.tasks.find(task => task.id === this.ui.taskId);
       const selectedNode = this.state.nodes.find(node => node.id === this.ui.baseId);
       const draftRefs = referencesFor(this.ui);
@@ -293,6 +330,22 @@
       const historical = selectedTask || (!composing && selectedNode);
       const selectedRefs = historical ? referencesFor(historical) : draftRefs;
       for (const item of this.plan.ordered) {
+        if (item.model) {
+          const previous = this.cards.get(item.id);
+          const card = this.callbacks.makeModel(item.model, previous);
+          if (card !== previous) {
+            if (previous) {
+              this.callbacks.removeModel?.(previous);
+              previous.remove();
+            }
+            card.classList.add('sb-model');
+            card.dataset.modelId = item.model.id;
+            this.cards.set(item.id, card);
+            this.world.append(card);
+          }
+          this.positionCard(item);
+          continue;
+        }
         const card = item.node ? this.makeNode(item.node, item.title) : this.makeTask(item.task);
         this.cards.set(item.id, card);
         const prompt = item.node?.generationPrompt ? this.renderPrompt(item) : null;
@@ -332,6 +385,13 @@
     drawConnections() {
       this.lines.replaceChildren();
       for (const child of this.plan.ordered) {
+        if (child.model) {
+          const source = this.plan.items.get(child.model.sourceNodeId);
+          const parent = this.plan.items.get(modelKey(child.model.parentModelId));
+          if (parent?.model) this.modelLine(parent, child);
+          if (source?.node && (!parent || parent.model.sourceNodeId !== source.id)) this.modelLine(source, child);
+          continue;
+        }
         const parent = this.plan.items.get(child.parent);
         if (parent) this.versionLine(parent, child);
       }
@@ -384,6 +444,37 @@
         'stroke-width': 1.9,
         'stroke-dasharray': '5 5'
       }));
+    }
+
+    modelLine(from, to) {
+      const right = to.x + to.width / 2 >= from.x + from.width / 2;
+      const sign = right ? 1 : -1;
+      const x1 = from.x + (right ? from.width : 0), y1 = from.y + (from.model ? MODEL.height : CARD.height) / 2;
+      let x2 = to.x + (right ? 0 : to.width);
+      const y2 = to.y + to.height / 2;
+      const gap = (x2 - x1) * sign;
+      let d = `M ${x1} ${y1}`;
+      if (gap < 0) {
+        // Vertically stacked cards connect round the outside of the prompt.
+        x2 += sign * to.width;
+        const outer = (right ? Math.max(x1, x2) : Math.min(x1, x2)) + sign * 42;
+        d += ` C ${outer} ${y1} ${outer} ${y2} ${x2} ${y2}`;
+      } else if (gap >= CARD.width && Math.abs(y1 - y2) < MODEL.height / 2) {
+        // A sibling may occupy the space between the source and the model.
+        const top = Math.min(from.y, to.y) - 42;
+        const a = x1 + sign * 22, b = x2 - sign * 22;
+        d += ` Q ${a} ${y1} ${a} ${y1 - 22} V ${top + 16} Q ${a} ${top} ${a + sign * 16} ${top}` +
+          ` H ${b - sign * 16} Q ${b} ${top} ${b} ${top + 16} V ${y2 - 22} Q ${b} ${y2} ${x2} ${y2}`;
+      } else {
+        const mid = (x1 + x2) / 2;
+        d += ` C ${mid} ${y1} ${mid} ${y2} ${x2} ${y2}`;
+      }
+      const line = svg('g', { class: 'sb-model-line', 'data-model-id': to.model.id,
+        color: from.model ? '#bca7ff' : 'var(--model-accent, #5eead4)', opacity: this.ui.baseId === from.id ? 1 : .7 });
+      line.append(svg('path', { d, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.8 }),
+        svg('circle', { cx: x1, cy: y1, r: 3, fill: 'currentColor' }),
+        svg('circle', { cx: x2, cy: y2, r: 3, fill: 'currentColor' }));
+      this.lines.append(line);
     }
 
     makeNode(node, directionTitle) {
@@ -578,6 +669,14 @@
       return { x: clientX - b.left, y: clientY - b.top };
     }
 
+    modelDropPosition(clientX, clientY) {
+      const point = this.localPoint(clientX, clientY);
+      return {
+        x: Math.round((point.x - this.tx) / this.scale - MODEL.width / 2),
+        y: Math.round((point.y - this.ty) / this.scale - MODEL.height / 2)
+      };
+    }
+
     changeZoom(value, point) {
       const previous = this.scale;
       this.scale = clamp(value, Math.min(.12, previous), 2.5);
@@ -660,6 +759,7 @@
       board.addEventListener('pointerup', e => this.pointerEnd(e, false));
       board.addEventListener('pointercancel', e => this.pointerEnd(e, true));
       board.addEventListener('wheel', e => {
+        if (e.target.closest('[data-model-interactive]')) return;
         if (!e.ctrlKey && !e.metaKey && e.target.closest('.sb-prompt-text')) return;
         e.preventDefault();
         this.autoFit = false;
@@ -673,6 +773,7 @@
         }
       }, { passive: false });
       board.addEventListener('keydown', e => {
+        if (e.target.closest('[data-model-interactive]')) { e.stopPropagation(); return; }
         if (e.target.closest('.sb-prompt')) return;
         const frame = e.target.closest?.('.sb-frame');
         if (frame && this.ui.mode === 'mark' && ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(e.key)) {
@@ -732,7 +833,7 @@
     }
 
     pointerStart(e) {
-      if ((e.button !== 0 && e.button !== 1) || e.target.closest('button,.sb-prompt') || !this.world) return;
+      if ((e.button !== 0 && e.button !== 1) || e.target.closest('button,input,textarea,select,a,.sb-prompt,[data-model-interactive]') || !this.world) return;
       this.pointerMap.set(e.pointerId, { x: e.clientX, y: e.clientY });
       this.container.setPointerCapture(e.pointerId);
       if (this.pointerMap.size === 2) {
@@ -744,7 +845,7 @@
         return;
       }
       const frame = e.target.closest('.sb-frame');
-      const card = e.target.closest('.sb-node,.sb-task');
+      const card = e.target.closest('.sb-node,.sb-task,.sb-model');
       const pan = e.button === 1 || this.ui.mode === 'pan' || this.container.dataset.space === 'true' || !card;
       const start = { x: e.clientX, y: e.clientY };
       e.preventDefault();
@@ -761,8 +862,9 @@
         this.sampleStroke(g, e);
         this.previewStroke(g);
       } else if (this.ui.mode === 'select') {
-        const { nodeId, taskId } = card.dataset;
-        this.gesture = { type: 'select', start, nodeId, taskId };
+        const { taskId, modelId } = card.dataset;
+        const nodeId = modelId ? modelKey(modelId) : card.dataset.nodeId;
+        this.gesture = { type: 'select', start, nodeId, taskId, modelId };
         if (nodeId) {
           const item = this.plan.items.get(nodeId);
           const point = this.localPoint(e.clientX, e.clientY);
@@ -837,9 +939,10 @@
         this.sampleStroke(g, e, true);
         this.callbacks.onStroke?.(g.id, g.points);
       } else if (g.type === 'move') {
-        this.callbacks.onMove?.(g.nodeId, g.position);
+        if (g.modelId) this.callbacks.onModelMove?.(g.modelId, g.position);
+        else this.callbacks.onMove?.(g.nodeId, g.position);
       } else if (g.type === 'select' && Math.hypot(e.clientX - g.start.x, e.clientY - g.start.y) < 6) {
-        if (g.nodeId) this.callbacks.onBase?.(g.nodeId);
+        if (g.nodeId && !g.modelId) this.callbacks.onBase?.(g.nodeId);
         else if (g.taskId) this.callbacks.onTask?.(g.taskId);
       }
     }

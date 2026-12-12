@@ -1,0 +1,6 @@
+{
+  "name": "juu-studio-canvas",
+  "productName": "Juu Studio Canvas",
+  "private": true,
+  "main": "main.js"
+}

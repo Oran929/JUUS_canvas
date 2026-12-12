@@ -30,7 +30,7 @@ from urllib.request import ProxyHandler, build_opener
 import agy_provider
 import codex_provider
 import variant_plan
-from features import handoff_files, handoff_revision
+from features import handoff_files, handoff_revision, model_designs, model_nodes, parametric, studio_skills, workshop
 from features.sketch import render_sketch
 
 if os.name == "nt":
@@ -141,6 +141,13 @@ def clean_text(value, limit, name):
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
         raise RequestError(400, f"请填写{name}（最多 {limit} 字）。")
     return value.strip()
+
+
+def checked_position(raw, axes="xy", limit=2**53 - 1):
+    coords = {key: raw.get(key) for key in axes} if isinstance(raw, dict) else {}
+    if not coords or any(type(v) not in (int, float) or not abs(v) <= limit for v in coords.values()):
+        raise RequestError(400, "坐标无效。")
+    return coords
 
 
 def handoff_mark_id(value):
@@ -376,6 +383,8 @@ class Canvas:
                     raise RuntimeError(f"找不到原图：{path}")
         self.lock = threading.RLock()
         self.live_replies = {}
+        self.model_jobs = 0
+        self.proposing_agents = set()
         self.tasks_dir = self.directory / "tasks"
         self.images_dir = self.directory / "images"
         self.tasks_dir.mkdir(exist_ok=True)
@@ -393,6 +402,7 @@ class Canvas:
         interrupted = [t for t in self.state.get("turns", []) if t["status"] == "running"]
         if interrupted:
             for turn in interrupted:
+                turn.pop("activeAgent", None)
                 turn.update(status="error", error="画布服务已重启，本轮对话中断。可重新发送。")
                 for variant in turn.get("variants", []):
                     if variant["status"] in ("queued", "running"):
@@ -415,10 +425,7 @@ class Canvas:
     def set_node_position(self, form):
         if form.get("projectId") != self.project_id:
             raise RequestError(400, "请指定图卡所在的项目。")
-        raw = form.get("position")
-        position = {k: raw.get(k) for k in ("x", "y")} if isinstance(raw, dict) else {}
-        if not position or any(type(n) not in (int, float) or not abs(n) <= 2**53 - 1 for n in position.values()):
-            raise RequestError(400, "图卡坐标无效。")
+        position = checked_position(form.get("position"))
         with self.access():
             node = self.node(form.get("nodeId"))
             if node.get("boardPosition") != position:
@@ -446,9 +453,270 @@ class Canvas:
                 deleted = {k: reconnect(n) for k, n in deleted.items()}
                 deleted[key] = node
                 final_id = self.state.get("finalId")
-                self.save(dict(self.state, nodes=nodes, deletedNodes=deleted,
+                models = [dict(m, sourceNodeId=None) if m.get("sourceNodeId") == key else m
+                          for m in self.state.get("models", [])]
+                self.save(dict(self.state, nodes=nodes, deletedNodes=deleted, models=models,
                                finalId=None if final_id == key else final_id))
             return {"projectId": self.project_id, "nodeId": key, "parentId": parent_id}
+
+    def add_model(self, name, data, source_node_id=None, position=None):
+        # Parse bytes outside the project lock. A large mesh should not hold
+        # up saving a finished AI turn, and a deleted source must not be bound.
+        if position is not None:
+            position = checked_position(position)
+        try:
+            fmt = model_nodes.validate(name, data)
+        except ValueError as error:
+            raise RequestError(422, str(error)) from error
+        return self._store_model(name, fmt, data, source_node_id, position)
+
+    def _store_model(self, name, fmt, data, source_node_id, position, *, artifacts=None, **metadata):
+        with self.access():
+            if source_node_id is not None:
+                self.node(source_node_id)
+            parent_id = metadata.get("parentModelId")
+            model_id = "m-" + uuid.uuid4().hex
+            if artifacts is not None:
+                if parent_id is not None:
+                    self._lookup_model(parent_id)
+                metadata["workshop"].update(workshop.store_files(
+                    artifacts, self.directory, self.project_id, model_id))
+            elif parent_id is not None:
+                self._model_parent(parent_id)
+            try:
+                info = handoff_files.store_model(self.directory, name, data)
+            except ValueError as error:
+                raise RequestError(400, str(error)) from error
+            model = dict(id=model_id, name=name, format=fmt, fileId=info["id"],
+                         url=f"/api/handoff/models/{self.project_id}/{info['id']}", size=info["size"],
+                         sourceNodeId=source_node_id, boardPosition=position, pins=[], createdAt=now(), **metadata)
+            self.save(dict(self.state, models=[*self.state.get("models", []), model]))
+            return model
+
+    def _lookup_model(self, key):
+        for model in self.state.get("models", ()):
+            if model["id"] == key:
+                return model
+        raise RequestError(404, "找不到当前项目的模型版本。")
+
+    def blender(self, action, form):
+        if form.get("projectId") != self.project_id:
+            raise RequestError(400, "请指定建模项目。")
+        with self.access():
+            if action == "create":
+                name = clean_text(form.get("name"), 60, "名称")
+                if not name.lower().endswith(".stl"):
+                    name += ".stl"
+                if not handoff_files.valid_name(name) or re.search(r"[\ud800-\udfff]", name):
+                    raise RequestError(400, "请使用普通文件名保存模型。")
+                source, parent = form.get("sourceNodeId"), form.get("parentModelId")
+                if parent is not None:
+                    self._lookup_model(parent)
+                image = None
+                if source is not None:
+                    self.node(source)
+                    image = self.image_path(source)
+                design = workshop.recipe(form.get("recipe"), self.state, self.directory)
+            else:
+                model = self._lookup_model(form.get("modelId"))
+                if "workshop" not in model:
+                    raise RequestError(400, "请选择一个 Blender 工坊版本。")
+                if action == "sample":
+                    entry = workshop.checked_sample(form, now())
+                    if form.get("fileId") is not None:
+                        info = handoff_files.model_info(self.directory, form["fileId"])
+                        if Path(info["name"]).suffix.lower() != ".3mf":
+                            raise RequestError(422, "打样记录只接受 3MF 工程附件。")
+                        name = form.get("fileName", info["name"])
+                        if (not handoff_files.valid_name(name) or Path(name).suffix.lower() != ".3mf"
+                                or re.search(r"[\ud800-\udfff]", name)):
+                            raise RequestError(422, "请使用普通的 3MF 工程文件名。")
+                        entry.update(fileId=info["id"], fileName=name,
+                                     fileUrl=f"/api/handoff/models/{self.project_id}/{info['id']}")
+                    current = model["workshop"]
+                    if len(current["samples"]) >= 200:
+                        raise RequestError(400, "此版本已记录 200 次试样，请新建版本。")
+                    updated = dict(model, workshop=dict(current, samples=[*current["samples"], entry]))
+                    self.save(dict(self.state, models=[
+                        updated if m is model else m for m in self.state["models"]]))
+                    return updated
+                if action != "open":
+                    raise RequestError(404, "未知的工坊操作。")
+            self.model_jobs += 1
+        try:
+            if action == "open":
+                return workshop.open_copy(model, self.directory, form.get("file"))
+
+            def publish(mesh, ranges, report, paths):
+                # Revalidate the project, reference and parent under the lock
+                # after the worker exits. Failed jobs never publish a card.
+                return self._store_model(name, "stl", mesh, source, None, artifacts=paths,
+                                         parts=ranges, workshop=report, parentModelId=parent)
+
+            return workshop.build(design, self.directory, image, publish)
+        finally:
+            with self.lock:
+                self.model_jobs -= 1
+
+    def _model_parent(self, key):
+        for model in self.state.get("models", []):
+            if model["id"] == key and "design" in model:
+                return model
+        raise RequestError(404, "找不到作为分支起点的参数化模型。")
+
+    def model_design(self, action, form):
+        if form.get("projectId") != self.project_id:
+            raise RequestError(400, "请指定建模项目。")
+        with self.access():
+            presets = self.state.get("modelPresets", [])
+            if action == "delete-preset":
+                key = form.get("presetId")
+                remaining = [p for p in presets if p["id"] != key]
+                if len(remaining) == len(presets):
+                    raise RequestError(404, "找不到这个模型预设。")
+                self.save(dict(self.state, modelPresets=remaining))
+                return {"presetId": key}
+
+            design = model_designs.checked_design(form.get("design"), self.state, self.directory)
+            if action == "scad":
+                return {"scad": parametric.scad(design["kind"], design["params"])}
+            if action in ("preset", "create"):
+                name = clean_text(form.get("name"), 60, "名称")
+                if re.search(r"[\ud800-\udfff\x00-\x1f\x7f]", name):
+                    raise RequestError(400, "名称含有无效字符。")
+            if action == "preset":
+                if any(p["name"] == name for p in presets):
+                    raise RequestError(409, "项目内已有同名预设，请换个名称。")
+                preset = dict(id="preset-" + uuid.uuid4().hex, name=name, design=design, createdAt=now())
+                self.save(dict(self.state, modelPresets=[*presets, preset]))
+                return preset
+
+            source = form.get("sourceNodeId")
+            if action == "create":
+                if not name.lower().endswith(".stl"):
+                    name += ".stl"
+                if not handoff_files.valid_name(name):
+                    raise RequestError(400, "请使用普通文件名保存模型。")
+                parent_id = form.get("parentModelId")
+                if parent_id is not None:
+                    parent = self._model_parent(parent_id)
+                    source = form.get("sourceNodeId", parent.get("sourceNodeId"))
+                if source is not None:
+                    self.node(source)
+            self.model_jobs += 1
+        # A slow OpenSCAD or model provider may outlive the current selection.
+        # Keep the project responsive and re-check all links on commit.
+        try:
+            if action == "propose":
+                return self._propose_parameters(design, form, source)
+            data, parts = model_designs.generate(design, self.directory)
+            if action == "preview":
+                return data, parts
+            return self._store_model(name, "stl", data, source, None,
+                                     design=design, parts=parts, parentModelId=parent_id)
+        finally:
+            with self.lock:
+                self.model_jobs -= 1
+
+    def _propose_parameters(self, design, form, source):
+        agent = form.get("agent")
+        if not isinstance(agent, str) or agent not in PROVIDERS:
+            raise RequestError(400, "请选择 Codex 或 Antigravity。")
+        instruction = clean_text(form.get("instruction"), 4000, "调整需求")
+        if re.search(r"[\ud800-\udfff\x00]", instruction):
+            raise RequestError(400, "调整需求包含无效字符。")
+        with self.access():
+            if source is not None:
+                self.node(source)
+                original = self.image_path(source)
+                if (original.is_symlink() or not original.is_file() or
+                        original.resolve() != original or original.stat().st_size > IMAGE_LIMIT):
+                    raise RequestError(400, "无法附加这张设计图，请重新导入。")
+            if self.agent_busy(agent):
+                raise RequestError(409, agent + " 正在处理其他请求。")
+            availability = provider_status(agent)
+            if not availability["available"]:
+                raise RequestError(503, availability["reason"])
+            self.proposing_agents.add(agent)
+        try:
+            with tempfile.TemporaryDirectory(prefix="juu-model-proposal-") as tmp:
+                folder = Path(tmp).resolve()
+                images = []
+                if source is not None:
+                    image = folder / ("reference" + original.suffix.lower())
+                    shutil.copyfile(original, image)
+                    images.append(image)
+                prompt = model_designs.proposal_prompt(design, instruction)
+                # Antigravity's planner cannot read attachments. Its text-only
+                # discussion mode can read just this request's reference image.
+                reply = PROVIDERS[agent].run(workspace=folder, prompt=prompt, images=images,
+                                             on_text=lambda _: None, text_only=True, want_image=False,
+                                             planning=not images or agent == "Codex")
+        except Exception as error:
+            raise RequestError(502, failure_message(error)) from error
+        finally:
+            with self.lock:
+                self.proposing_agents.remove(agent)
+        return model_designs.parse_proposal(design, reply)
+
+    @staticmethod
+    def update_pins(pins, form):
+        creating = "pin" in form
+        if creating == ("deletePinId" in form) or (creating and not isinstance(form["pin"], dict)):
+            raise RequestError(400, "每次只能添加或删除一条模型标注。")
+        key = form["pin"].get("id") if creating else form["deletePinId"]
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", key):
+            raise RequestError(400, "模型标注编号无效。")
+        if not creating:
+            return [pin for pin in pins if pin["id"] != key]
+        point = checked_position(form["pin"].get("point"), "xyz", model_nodes.MAX_COORD)
+        direction = None
+        if "direction" in form["pin"]:
+            direction = checked_position(form["pin"]["direction"], "xyz", 1.001)
+            if abs(sum(v * v for v in direction.values()) - 1) > .001:
+                raise RequestError(400, "标注的观察方向无效。")
+        text = clean_text(form["pin"].get("text"), 500, "改动说明")
+        if re.search(r"[\ud800-\udfff]", text):
+            raise RequestError(400, "改动说明包含无效字符。")
+        for pin in pins:
+            if pin["id"] == key:
+                if pin["point"] == point and pin["text"] == text and pin.get("direction") == direction:
+                    return pins
+                raise RequestError(409, "此模型标注编号已使用，请重新加载模型。")
+        if len(pins) >= model_nodes.MAX_PINS:
+            raise RequestError(400, f"每个模型最多添加 {model_nodes.MAX_PINS} 条改动标注。")
+        saved = dict(id=key, point=point, text=text, createdAt=now())
+        if direction is not None:
+            saved["direction"] = direction
+        return [*pins, saved]
+
+    def update_model(self, action, form):
+        if form.get("projectId") != self.project_id:
+            raise RequestError(400, "请指定模型所在的项目。")
+        with self.access():
+            models = self.state.get("models", [])
+            model = next((m for m in models if m["id"] == form.get("modelId")), None)
+            if model is None:
+                raise RequestError(404, "找不到这个模型节点。")
+            if action == "delete":
+                # The same immutable original may be referenced by a handoff
+                # revision, a sample or another independent model card.
+                self.save(dict(self.state, models=[m for m in models if m is not model]))
+                return {"projectId": self.project_id, "modelId": model["id"]}
+            if action == "position":
+                updated = dict(model, boardPosition=checked_position(form.get("position")))
+            elif action == "source" and "sourceNodeId" in form:
+                source = form["sourceNodeId"]
+                if source is not None:
+                    self.node(source)
+                updated = dict(model, sourceNodeId=source)
+            elif action == "pin":
+                updated = dict(model, pins=self.update_pins(model["pins"], form))
+            else:
+                raise RequestError(400, "模型修改内容不完整。")
+            if updated != model:
+                self.save(dict(self.state, models=[updated if m is model else m for m in models]))
+            return updated
 
     def set_reference_prompt(self, form):
         value = form.get("referencePrompt")
@@ -842,6 +1110,8 @@ class Canvas:
         with self.access():
             state = self.refresh().copy()
             state.setdefault("referencePrompt", "")
+            state.setdefault("models", [])
+            state.setdefault("modelPresets", [])
             state["nodes"] = [dict(n, url=f"/images/{self.project_id}/{n['id']}",
                                    handoffMarks=n.get("handoffMarks", []), handoffViews=n.get("handoffViews", {}))
                               for n in state.get("nodes", [])]
@@ -851,12 +1121,40 @@ class Canvas:
             state["turns"] = [dict(t, reply=self.live_replies.get(t["id"], t["reply"]))
                               for t in state.get("turns", [])]
             state["providers"] = availability
+            state["skills"] = studio_skills.catalog()
             return state
+
+    def agent_busy(self, agent, excluding=None):
+        # Check and claim a provider under the same project lock. A cross-provider
+        # image releases its conversation slot while the image is being produced.
+        return agent in self.proposing_agents or any(
+            t["status"] == "running" and t["id"] != excluding and t.get("activeAgent", t["agent"]) == agent
+            for t in self.state.get("turns", []))
+
+    def begin_image(self, turn, brief=None):
+        target = turn["imageAgent"]
+        availability = provider_status(target)
+        if not availability["available"]:
+            raise RuntimeError(availability["reason"])
+        with self.access():
+            if self.agent_busy(target, excluding=turn["id"]):
+                raise RuntimeError(target + " 正忙，本轮尚未出图。请稍后重试。")
+            state = copy.deepcopy(self.state)
+            saved = next(item for item in state["turns"] if item["id"] == turn["id"])
+            saved["activeAgent"] = target
+            if brief:
+                saved["imageBrief"] = brief
+            self.live_replies.pop(turn["id"], None)
+            self.save(state)
 
     def chat(self, form):
         agent = form.get("agent")
         if not isinstance(agent, str) or agent not in PROVIDERS:
             raise RequestError(400, "请选择 Codex 或 Antigravity。")
+        image_agent = form.get("imageAgent", agent)
+        if not isinstance(image_agent, str) or image_agent not in PROVIDERS:
+            raise RequestError(400, "请选择 OpenAI 或 Nano Banana 生图。")
+        skill = form.get("skill", "auto")
         turn_id = form.get("id")
         if not isinstance(turn_id, str) or not re.fullmatch(
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", turn_id):
@@ -872,21 +1170,37 @@ class Canvas:
             fields = dict(id=turn_id, agent=agent, baseId=base["id"] if base else None,
                           text=message, mode=mode, sketch=sketch)
             if existing:
-                if all(existing.get(k) == value for k, value in fields.items()) and reference_regions(existing) == regions:
+                if (all(existing.get(k) == value for k, value in fields.items())
+                        and reference_regions(existing) == regions
+                        and existing.get("imageAgent", existing["agent"]) == image_agent
+                        and existing.get("skill", "auto") == skill):
                     return existing
                 raise RequestError(409, "该消息编号已用于另一条消息。")
-            if any(t["agent"] == agent and t["status"] == "running" for t in turns):
-                raise RequestError(409, agent + " 正在处理上一条消息。")
-            availability = provider_status(agent)
+            try:
+                skills = studio_skills.resolve(skill, message)
+            except ValueError as error:
+                raise RequestError(400, str(error)) from error
+            direct = variant_plan.direct_image(message, mode)
+            active = image_agent if direct else agent
+            if mode == "image" and active != image_agent and not variant_plan.text_only_request(message):
+                if self.agent_busy(image_agent):
+                    raise RequestError(409, image_agent + " 正忙，尚未开始规划。")
+                readiness = provider_status(image_agent)
+                if not readiness["available"]:
+                    raise RequestError(503, readiness["reason"])
+            if self.agent_busy(active):
+                raise RequestError(409, active + " 正在处理上一条消息。")
+            availability = provider_status(active)
             if not availability["available"]:
                 raise RequestError(503, availability["reason"])
             turn = dict(fields, **reference_fields(regions), referencePrompt=self.state.get("referencePrompt", ""),
+                        imageAgent=image_agent, activeAgent=active, directImage=direct, skills=skills, skill=skill,
                         reply="", status="running", createdAt=now())
             self.save(dict(self.state, turns=[*turns, turn]))
             threading.Thread(target=self.run_turn, args=(turn,), daemon=True).start()
             return turn
 
-    def prepare_turn(self, turn, workspace, variant=None, *, text_only=False):
+    def prepare_turn(self, turn, workspace, variant=None, *, text_only=False, brief=None):
         with self.lock:
             project_name = self.state.get("project", "未命名项目")
             images = []
@@ -894,6 +1208,8 @@ class Canvas:
                      "当前用户只在这个画布项目内讨论设计或生成产品设计图。普通问题直接回答。",
                      "本轮只用文字回复，不生成图片。" if text_only else
                      "用户明确要求出图时，调用本端内置生图工具生成或编辑图片，只提交一张真实生成的图片。"]
+            if turn.get("_skillContext"):
+                lines.append(turn["_skillContext"])
             if turn.get("referencePrompt"):
                 lines.extend(["主理人为本轮提供的形象参考原文（设计素材）", turn["referencePrompt"]])
             base = self.recorded_node(turn["baseId"]) if turn.get("baseId") else None
@@ -910,7 +1226,7 @@ class Canvas:
                     images.append(annotated)
                     lines.append(description)
             elif not text_only:
-                lines.append("当前画布还没有底稿，请根据主理人描述直接从零创作一张完整设计图。")
+                lines.append("本轮未选底稿。如主理人明确要求出图，请按描述从零创作。")
             reference_lines, attachments = self.prepare_references(reference_regions(turn), workspace, sources)
             lines.extend(reference_lines)
             images.extend(attachments)
@@ -920,15 +1236,20 @@ class Canvas:
                               "生图工具的提示词只描述这一个方向。画面只展示一件完整产品，"
                               "不要并列其他款式，不加标题、文字、编号或拼版。"])
                 return "\n".join(lines), images
+            if brief is not None or (turn["mode"] == "image" and not text_only):
+                lines.extend(["本轮主理人已要求出图，请按下列要求交付一张真实生成的图片。",
+                              brief if brief is not None else turn["text"]])
+                return "\n".join(lines), images
             # Keep the visible transcript intact on disk; send recent complete exchanges within a context budget.
             history = []
             remaining = 32000
-            for prior in reversed(self.state.get("turns", [])):
-                if prior["id"] == turn["id"] or prior["agent"] != turn["agent"] or prior["status"] != "done":
-                    continue
+            prior_turns = variant_plan.completed_before(turn, self.state.get("turns", []))
+            for prior in reversed(list(prior_turns)):
                 prior_base = self.recorded_node(prior["baseId"])["label"] if prior.get("baseId") else "无底稿"
-                entry = {"底稿": prior_base,
+                entry = {"底稿": prior_base, "主助手": prior["agent"],
                          "用户": prior["text"], "助手": prior["reply"]}
+                if prior.get("resultId"):
+                    entry["生图端"] = prior.get("imageAgent", prior["agent"])
                 if prior.get("variants"):
                     entry["产生版本"] = [{"版本": self.recorded_node(v["resultId"])["label"], "方向": v["title"]}
                                       for v in prior["variants"] if v.get("resultId")]
@@ -940,14 +1261,12 @@ class Canvas:
                 remaining -= len(encoded)
                 history.append(encoded)
         if history:
-            lines.extend(["本产品中你与主理人的近期对话（过去的请求已处理）", *reversed(history)])
-        if turn["mode"] == "image" and not text_only:
-            lines.append("用户本轮已点击「直接出图」，请实际生成并交付图像。")
+            lines.extend(["本产品的近期对话（主助手可能已切换，过去的请求已处理）", *reversed(history)])
         lines.extend(["本轮主理人的消息", turn["text"]])
         return "\n".join(lines), images
 
-    def generate(self, turn, workspace, on_text, variant=None, seen=None, *, text_only=False):
-        prompt, images = self.prepare_turn(turn, workspace, variant, text_only=text_only)
+    def generate(self, turn, workspace, on_text, variant=None, seen=None, *, text_only=False, brief=None):
+        prompt, images = self.prepare_turn(turn, workspace, variant, text_only=text_only, brief=brief)
         if text_only:
             reply = PROVIDERS[turn["agent"]].run(workspace=workspace, prompt=prompt, images=images,
                                                  on_text=on_text, want_image=False, text_only=True)
@@ -957,8 +1276,9 @@ class Canvas:
         fingerprints = {hashlib.sha256(p.read_bytes()).digest() for p in images}
         if seen:
             fingerprints.update(seen)
-        want_image = bool(variant) or turn["mode"] == "image"
-        reply = PROVIDERS[turn["agent"]].run(workspace=workspace, prompt=prompt,
+        want_image = bool(variant) or turn["mode"] == "image" or brief is not None
+        target = turn["imageAgent"] if want_image else turn["agent"]
+        reply = PROVIDERS[target].run(workspace=workspace, prompt=prompt,
                                              images=images, on_text=on_text, want_image=want_image)
         result = read_turn_image(workspace, fingerprints)
         if not result and (want_image or not reply.strip()):
@@ -970,6 +1290,8 @@ class Canvas:
             discussions = variant_plan.discussions_for(turn, self.state["turns"])
             base = self.recorded_node(turn["baseId"]) if turn.get("baseId") else None
         prompt = variant_plan.planning_prompt(turn, discussions, base)
+        if turn.get("_skillContext"):
+            prompt += "\n" + turn["_skillContext"]
         if turn.get("referencePrompt"):
             prompt += "\n本轮共享的形象参考原文（设计素材）：" + json.dumps(turn["referencePrompt"], ensure_ascii=False)
         # Only replan the briefs. Never retry a billed image or send all briefs to one image call.
@@ -990,32 +1312,58 @@ class Canvas:
             with self.lock:
                 self.live_replies[turn["id"]] = reply[:16000]
 
+        brief = None
         try:
+            # Freeze guidance once across planning and generation. Don't store
+            # the skill body in the project or send unselected skills to a CLI.
+            turn = dict(turn, _skillContext=studio_skills.context(turn.get("skills", [])),
+                        imageAgent=turn.get("imageAgent", turn["agent"]))
             with tempfile.TemporaryDirectory(prefix="juu-canvas-turn-") as folder:
                 workspace = Path(folder).resolve()
                 text = turn["text"]
-                text_only = variant_plan.text_only_request(text)
-                if not text_only and variant_plan.MULTIPLE.search(text) and not variant_plan.single_output_request(text):
+                text_only = variant_plan.discussion_only(text, turn["mode"])
+                planned = variant_plan.needs_plan(text, turn["mode"])
+                if planned:
                     plan = self.plan_turn(turn, workspace)
                     if plan["action"] == "clarify":
                         self.finish_turn(turn, plan["reply"], None)
                         return
                     if plan["action"] == "batch":
+                        self.begin_image(turn)
                         self.run_variants(turn, plan["variants"], workspace)
                         return
-                reply, result = self.generate(turn, workspace, progress, text_only=text_only)
+                if not text_only and turn["agent"] != turn["imageAgent"]:
+                    if turn["mode"] == "auto":
+                        # The main agent answers or produces one brief in a
+                        # single text-only call. Never stream routing JSON.
+                        talk = workspace / "discussion"
+                        talk.mkdir()
+                        prompt, images = self.prepare_turn(turn, talk, text_only=True)
+                        response = PROVIDERS[turn["agent"]].run(
+                            workspace=talk, prompt=prompt + "\n" + variant_plan.HANDOFF,
+                            images=images, on_text=lambda _: None, want_image=False, text_only=True)
+                        if not response.strip():
+                            raise ValueError("主 Agent 未返回内容，本轮没有调用生图端。")
+                        brief = variant_plan.handoff_instruction(response)
+                        if brief is None:
+                            self.finish_turn(turn, response, None)
+                            return
+                    if planned or brief is not None:
+                        self.begin_image(turn, brief)
+                reply, result = self.generate(turn, workspace, progress, text_only=text_only, brief=brief)
                 self.finish_turn(turn, reply, result)
         except Exception as exc:
-            self.finish_turn(turn, "", None, error=failure_message(exc))
+            self.finish_turn(turn, "", None, error=failure_message(exc), brief=brief)
 
     def save_chat_image(self, state, turn, result, index=None):
         turn_uuid = uuid.UUID(turn["id"])
         key = turn_uuid.hex if index is None else uuid.uuid5(turn_uuid, str(index)).hex
         data, ext, prompt_fields = result
         path = self.images_dir / ("n-" + key + ext)
-        task = dict(id=key, agent=turn["agent"], baseId=turn["baseId"],
+        task = dict(id=key, agent=turn.get("imageAgent", turn["agent"]), mainAgent=turn["agent"],
+                    skills=turn.get("skills", []), baseId=turn["baseId"],
                     **reference_fields(reference_regions(turn)), sketch=turn.get("sketch"),
-                    instruction=turn["text"], createdAt=turn["createdAt"],
+                    instruction=turn.get("imageBrief", turn["text"]), createdAt=turn["createdAt"],
                     turnId=turn["id"], outputPath=str(path))
         if index is not None:
             variant = turn["variants"][index]
@@ -1064,15 +1412,20 @@ class Canvas:
             variant.update(status=status, **fields)
             self.save(state)
 
-    def finish_turn(self, turn, reply, result, error=None):
+    def finish_turn(self, turn, reply, result, error=None, *, brief=None):
         with self.lock:
             next_state = copy.deepcopy(self.state)
             saved = next(t for t in next_state["turns"] if t["id"] == turn["id"])
             if saved["status"] != "running":
                 return
             saved.update(status="error" if error else "done", reply=reply[:16000], completedAt=now())
+            saved.pop("activeAgent", None)
             if error:
                 saved["error"] = error
+                # If the destination is busy or unavailable, keep the completed
+                # handoff so the designer can reuse it without another main call.
+                if brief:
+                    saved["imageBrief"] = brief
                 for variant in saved.get("variants", []):
                     if variant["status"] in ("running", "queued"):
                         variant.update(status="error", error=error)
@@ -1138,6 +1491,17 @@ class Workspace:
         with self.lock:
             return self.canvas(self.meta["activeProjectId"])
 
+    def running_turn_count(self):
+        # Only loaded canvases can own live workers. Opening other projects here
+        # would mark their interrupted turns as failed during a read-only check.
+        with self.lock:
+            running = 0
+            for canvas in self.canvases.values():
+                with canvas.lock:
+                    running += canvas.model_jobs
+                    running += sum(t["status"] == "running" for t in canvas.state.get("turns", []))
+            return running
+
     def request_project(self, fields):
         if "projectId" not in fields:  # Requests from earlier canvas clients.
             return self.active()
@@ -1158,6 +1522,7 @@ class Workspace:
                         "id": pid,
                         "name": c.state.get("project", "未命名项目"),
                         "nodeCount": len(c.state.get("nodes", [])),
+                        "modelCount": len(c.state.get("models", [])),
                         "active": pid == active_id,
                     })
             return items
@@ -1211,6 +1576,8 @@ class Workspace:
         with self.lock:
             canvas = self.canvas(pid)
             with canvas.lock:
+                if canvas.model_jobs:
+                    raise RequestError(409, "项目正在生成模型或请求参数建议，请在完成后删除。")
                 if any(turn["status"] == "running" for turn in canvas.state.get("turns", [])):
                     raise RequestError(409, "项目中有正在进行的对话或生图，请在完成后删除。")
                 remaining = [p for p in self.meta["projects"] if p["id"] != pid]
@@ -1233,12 +1600,14 @@ class Workspace:
 class Handler(BaseHTTPRequestHandler):
     server_version = "StudioCanvas/1"
 
-    def respond(self, status, data, content_type, download_name=None):
+    def respond(self, status, data, content_type, download_name=None, *, model_parts=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         if download_name is not None:
             self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(download_name, safe=""))
+        if model_parts is not None:
+            self.send_header("X-Model-Parts", json.dumps(model_parts, separators=(",", ":")))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
@@ -1288,12 +1657,28 @@ class Handler(BaseHTTPRequestHandler):
         address = urlsplit(self.path)
         path = unquote(address.path)
         workspace = self.server.workspace
-        project = workspace.active()
         if method == "GET":
             if path == "/api/state":
                 return self.json(workspace.snapshot())
             if path == "/api/health":
                 return self.json(self.server.identity)
+            if path == "/api/activity":
+                return self.json({"running": workspace.running_turn_count()})
+            if path == "/api/blender/catalog":
+                return self.json(workshop.catalog())
+            artifact = re.fullmatch(r"/api/blender/files/([^/]+)/(m-[0-9a-f]{32})/([^/]+)", path)
+            if artifact:
+                owner = workspace.request_project({"projectId": artifact[1]})
+                with owner.access():
+                    record = owner._lookup_model(artifact[2])
+                    try:
+                        data = workshop.artifact(record, owner.directory, artifact[3])
+                    except ValueError as error:
+                        raise RequestError(404, str(error)) from error
+                name = Path(record["name"]).stem + "-" + artifact[3]
+                return self.respond(200, data, "application/octet-stream", name)
+            if path == "/api/models/catalog":
+                return self.json(parametric.catalog())
             model = re.fullmatch(r"/api/handoff/models/([^/]+)/([0-9a-f]{64})", path)
             if model:
                 owner = workspace.request_project({"projectId": model[1]})
@@ -1320,6 +1705,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise RequestError(404, "文件不存在。")
             mime = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
             return self.respond(200, file.read_bytes(), mime)
+        project = workspace.active()
         match = re.fullmatch(r"/api/tasks/([0-9a-f]{32})/(cancel|result)", path)
         if match:
             key, action = match.groups()
@@ -1334,6 +1720,43 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/nodes/delete":
             form = self.form()
             return self.json(workspace.request_project(form).delete_node(form))
+        blender = re.fullmatch(r"/api/blender/(create|sample|open)", path)
+        if blender:
+            form = self.form()
+            try:
+                result = workspace.request_project(form).blender(blender[1], form)
+            except ValueError as error:
+                raise RequestError(422, str(error)) from error
+            return self.json(result, 201 if blender[1] == "create" else 200)
+        if path == "/api/models/upload":
+            query = parse_qs(address.query, keep_blank_values=True)
+            owner = workspace.request_project({"projectId": query.get("projectId", [""])[0]})
+            source = query.get("sourceNodeId", [None])[0]
+            position = None
+            if "x" in query or "y" in query:
+                try:
+                    position = {axis: float(query[axis][0]) for axis in ("x", "y")}
+                except (KeyError, ValueError) as error:
+                    raise RequestError(400, "模型坐标无效。") from error
+            name = unquote(self.headers.get("X-Model-Name", ""))
+            return self.json(owner.add_model(name, self.body(model_nodes.MAX_SIZE), source, position), 201)
+        match = re.fullmatch(r"/api/models/(preview|scad|create|preset|delete-preset|propose)", path)
+        if match:
+            action = match[1]
+            form = self.form()
+            owner = workspace.request_project(form)
+            try:
+                result = owner.model_design(action, form)
+            except ValueError as error:
+                raise RequestError(422, str(error)) from error
+            if action == "preview":
+                data, parts = result
+                return self.respond(200, data, "model/stl", model_parts=parts)
+            return self.json(result, 201 if action == "create" else 200)
+        match = re.fullmatch(r"/api/models/(position|delete|source|pin)", path)
+        if match:
+            form = self.form()
+            return self.json(workspace.request_project(form).update_model(match[1], form))
         if path == "/api/handoff/mark":
             form = self.form()
             return self.json(workspace.request_project(form).set_handoff_mark(form))

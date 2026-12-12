@@ -1,0 +1,163 @@
+/* Local Blender workspace. Keep the saved revision visible beside the draft controls. */
+#blenderDialog {
+  --line: #b6d6fa1f; --dim: #a4b7c9; --peach: #ffc395; --mint: #97edda;
+  background: #121923; color: #e6edf4; font-size: 13px; line-height: 1.5;
+  width: min(1680px, calc(100vw - 46px)); height: min(1080px, calc(100dvh - 58px));
+  max-width: none; max-height: none; overflow: hidden; accent-color: var(--peach);
+}
+#blenderDialog .dialog-inner { display: grid; grid-template-rows: auto minmax(0,1fr) auto; height: 100%; padding: 0; }
+#blenderDialog .bw-flex { display: flex; min-width: 0; gap: 9px; align-items: center; }
+#blenderDialog :is(header,footer) { padding: 12px 18px; background: linear-gradient(#1c2430,#161e2a); border-bottom: 1px solid var(--line); }
+#bwTitle { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 620; margin: 0 12px 0 0; white-space: nowrap; }
+#bwTitle svg { height: 22px; width: 22px; fill: none; stroke-width: 1.6; stroke: var(--peach); stroke-linejoin: round; stroke-linecap: round; }
+#blenderDialog .bw-clip { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#bwOrigin { font-size: 12px; color: var(--dim); }
+#blenderDialog :is(input:not([type=range],[type=checkbox]),textarea,select) {
+  background: #0c121b; border: 1px solid #b1d6f227; color: #edf1fa;
+  width: 100%; min-width: 0; padding: 7px 9px; font: inherit; border-radius: 8px;
+}
+#blenderDialog :is(input,textarea,select,button,a):focus-visible { outline: 1px solid var(--peach); }
+#blenderDialog :is(input,textarea):invalid:not(:placeholder-shown) { border-color: #ff9876; }
+#blenderDialog input#bwName { width: clamp(148px,20vw,320px); padding: 6px 10px; }
+#blenderDialog :is(input[type=range],input[type=checkbox]) { cursor: pointer; margin: 0; }
+#blenderDialog input[type=range] { width: 100%; min-width: 50px; height: 14px; }
+#blenderDialog input[type=checkbox] { vertical-align: -1.5px; }
+#blenderDialog select { text-overflow: ellipsis; cursor: pointer; margin-top: 6px; font-size: 12.5px; }
+#blenderDialog button, #blenderDialog .bw-download {
+  border-radius: 8px; line-height: 1.35; padding: 7px 11px; font-size: 12px; font-weight: 540;
+  white-space: nowrap; text-decoration: none; transition: background .14s,color .14s;
+  display: inline-flex; justify-content: center; gap: 6px; align-items: center; color: #d0dfec;
+}
+#blenderDialog :is(button,.bw-download):hover:not(:disabled) { background-color: #badfff19; color: white; }
+#blenderDialog button[aria-pressed=true] { background-color: #ffbe841c; color: var(--peach); }
+#blenderDialog button:disabled { opacity: .45; }
+#blenderDialog .bw-primary { margin-left: auto; background: var(--peach); color: #352116; font-weight: 640; padding: 9px 15px; }
+#blenderDialog .bw-primary:hover:not(:disabled) { color: #352116; background: #ffdab6; }
+#blenderDialog #bwClose { padding-inline: 7px; }
+#blenderDialog small { display: block; font-size: 11.5px; line-height: 1.65; color: var(--dim); margin-top: 6px; overflow-wrap: anywhere; }
+#blenderDialog :is(h3,label) { font-size: 13px; font-weight: 570; }
+#blenderDialog label:has(input[type=checkbox]) { cursor: pointer; }
+#blenderDialog h3 { margin: 14px 0 10px; }
+#blenderDialog .bw-grid { display: grid; grid-template-columns: clamp(248px,21vw,320px) minmax(0,1fr) clamp(259px,22vw,340px); }
+#blenderDialog .bw-grid > * { min-width: 0; min-height: 0; }
+#bwRecipe, #bwOutput { overflow: auto; scrollbar-width: thin; scrollbar-color: #d0e5ff30 transparent; padding: 0 17px 14px; }
+#bwRecipe { border-right: 1px solid var(--line); }
+#bwRecipe section { padding-block: 15px; }
+#bwRecipe section + section { border-top: 1px solid var(--line); }
+#bwRecipe .bw-control { margin-top: 10px; }
+#bwRecipe .bw-row { display: flex; align-items: center; gap: 6px; }
+#bwRecipe .bw-row label { flex: 1; font-size: 12.5px; font-weight: 450; }
+#bwRecipe .bw-row span { font: 11px var(--mono); color: var(--dim); }
+#bwRecipe .bw-row input[type=number] { padding: 5px 6px; max-width: 79px; background: #1c2735; text-align: right; font: 12px var(--mono); }
+#bwCutControls { margin-top: 8px; }
+#bwRecipe details { margin-top: 12px; }
+#bwRecipe summary { color: #dfebfa; cursor: pointer; font-size: 12px; }
+#bwRecipe #bwGap { color: var(--mint); }
+#blenderDialog .bw-center {
+  display: grid; grid-template-rows: auto minmax(0,1fr) auto auto; isolation: isolate;
+  background: radial-gradient(circle, #b9d1ed25 .9px,transparent 1px) center / 22px 22px,
+    radial-gradient(ellipse at 48% 48%,#293f57,#182535 65%,#0f1926);
+}
+#blenderDialog .bw-toolbar { padding: 13px 10px 0; flex-wrap: wrap; justify-content: center; min-height: 39px; }
+#bwAngles { display: flex; gap: 1px; background: #0b151fd9; border: 1px solid var(--line); padding: 3px; border-radius: 11px; }
+#bwAngles button { min-width: 31px; padding-block: 5px; }
+#blenderDialog #bwCompare { background: #0d151dc9; border: 1px solid var(--line); }
+#bwStage { position: relative; display: flex; margin: 6px; min-height: 0; }
+#bwReference, #bwStage .bw-mesh { position: relative; flex: 1; min-width: 0; min-height: 0; }
+#bwReference { background: #0d141cc9; border: 1px solid var(--line); border-radius: 13px; overflow: hidden; }
+#bwImage { display: block; width: 100%; height: 100%; object-fit: contain; }
+#bwCaption { position: absolute; top: 10px; left: 10px; color: #d9e6f2; background: #101a27de; padding: 4px 9px; border-radius: 7px; font-size: 11px; }
+#bwView { position: absolute; inset: 0; }
+#bwSketch { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+#bwSketch svg { width: min(94%,420px); min-height: 0; max-height: 79%; }
+#bwSketch strong { font-weight: 560; font-size: 15px; letter-spacing: .05em; }
+#bwHint, #bwLoading { position: absolute; left: 50%; transform: translate(-50%,-50%); top: 50%; width: max-content; max-width: 92%;
+  color: #f6c59c; line-height: 1.65; background: #0b131fe8; padding: 9px 15px; border: 1px solid var(--line); border-radius: 12px; text-align: center; }
+#bwLoading { top: 12%; color: var(--peach); box-shadow: var(--glass-shadow); pointer-events: none; }
+#bwLoading::before { content: ""; display: inline-block; margin-right: 9px; vertical-align: -2px; width: 11px; height: 11px; border-radius: 50%;
+  border: 2px solid #fdd2a84f; border-block-start-color: currentColor; animation: bw-spin .9s linear infinite; }
+@keyframes bw-spin { to { transform: rotate(1turn); } }
+#blenderDialog .bw-readout { display: flex; flex-wrap: wrap; justify-content: center; gap: 5px 16px; font-size: 11.5px; color: var(--dim); padding: 4px 10px 14px; }
+#bwMeasure { font: 11.5px/1.6 var(--mono); color: #d3e2ef; }
+#bwPieces { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; padding: 11px 14px; background: #101c2bc9; border-top: 1px solid var(--line); }
+#bwPieces label { white-space: nowrap; font-size: 12px; color: #d5e4f1; }
+#bwPieces > label { flex: 1; min-width: 160px; }
+#bwPieces input[type=checkbox] { margin-right: 5px; accent-color: #b7a4eb; }
+#bwPieces [data-part=upper] { accent-color: #ffb175; }
+#bwPieces [data-part=cassette] { accent-color: #66d9e8; }
+#bwSpread { min-width: 40px; font: 11px var(--mono); color: var(--dim); }
+#bwOutput { border-left: 1px solid var(--line); }
+#bwOutput #bwTabs { position: sticky; top: 0; background: #121923; padding: 13px 0; gap: 3px; z-index: 1; }
+#bwTabs button { flex: 1; padding-inline: 6px;}
+#bwManifest { margin-bottom: 12px; }
+#bwManifest .bw-list-item { display: flex; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); padding-block: 12px; }
+#bwManifest .bw-list-item::before { display: block; content: ""; width: 6px; height: 6px; transform: rotate(45deg); background: var(--peach); }
+#bwVersion { color: var(--mint); font-size: 12px; margin-bottom: 11px; }
+#bwFiles .bw-file { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 5px; }
+#bwFiles .bw-file button, #bwSaveSample { background: #9edee315; color: #b1edf5; border: 1px solid #bbedfe21; flex: 1; }
+#blenderDialog .bw-download { font: 550 11.5px var(--mono); min-width: 67px; padding: 8px; border: 1px solid var(--line); color: var(--mint); }
+#blenderDialog .bw-check, #blenderDialog .bw-record { margin-top: 10px; border-top: 1px solid var(--line); padding: 10px 0 3px; }
+#bwChecks .bw-flex { font-size: 11.5px; }
+#bwChecks b { font-size: 13px; font-weight: 540; }
+#bwChecks .bw-download { margin-left: auto; }
+#blenderDialog .bw-ok { color: var(--mint); }
+#blenderDialog :is(.bw-warn,.bw-error) { color: var(--peach); }
+#bwSampleForm label { display: block; margin: 12px 0 6px; }
+#bwSampleForm #bwResult { margin: 0; }
+#bwNote { resize: vertical; min-height: 60px; }
+#blenderDialog #bwSaveSample { width: 100%; margin-block: 9px; }
+#bwSamples p { white-space: pre-wrap; word-break: break-word; margin: 6px 0; }
+#blenderDialog footer { border: 0; border-top: 1px solid var(--line); justify-content: space-between; color: var(--dim); font-size: 11.5px; padding: 8px 15px; }
+#bwEngine { white-space: nowrap; }
+#bwEngine::before { content:""; background: var(--mint); width: 6px; height: 6px; display: inline-block; border-radius: 50%; margin-right: 7px; }
+#bwEngine.bw-error::before { background: var(--peach); }
+#bwStatus { text-align: right; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#bwStatus.bw-error { white-space: normal; max-height: 4.7em; overflow: auto; }
+@media(max-width:1120px) {
+  #blenderDialog { width: calc(100vw - 16px); height: calc(100dvh - 44px); }
+  #blenderDialog .bw-grid { grid-template-columns: 207px minmax(0,1fr) 219px; }
+  #bwRecipe, #bwOutput { padding-inline: 11px; }
+  #bwTitle { margin: 0; }
+  #bwOrigin { display: none; }
+  #bwStage:has(#bwReference:not([hidden])) { flex-direction: column; }
+  #bwReference { flex: .65; }
+  #blenderDialog .bw-toolbar { padding: 8px 4px 0; gap: 5px; }
+  #blenderDialog #bwAngles button { min-width: 26px; padding-inline: 6px; }
+  #bwTabs button, #bwFiles .bw-file button { padding-inline: 4px; }
+  #bwFiles .bw-download { padding-inline: 4px; min-width: 60px; }
+}
+@media(max-height:740px) {
+  #blenderDialog :is(header,footer) { padding-block: 7px; }
+  #bwRecipe section { padding-block: 9px; }
+  #bwRecipe .bw-control { margin-top: 5px; }
+}
+@media(max-width:750px) {
+  #blenderDialog { width: calc(100vw - 8px); max-height: none; height: calc(100dvh - 12px); border-radius: 12px; }
+  #blenderDialog .bw-grid { grid-template-columns: repeat(2,minmax(0,1fr)); overflow: auto; grid-template-rows: minmax(310px,58vh) auto; }
+  #blenderDialog .bw-center { grid-area: 1/1/2/-1; }
+  #bwRecipe, #bwOutput { overflow: visible; }
+  #blenderDialog header { padding-inline: 10px; flex-wrap: wrap; gap: 5px; }
+  #bwTitle { font-size: 13px; }
+  #blenderDialog #bwName { min-width: 85px; flex: 1; }
+  #blenderDialog #bwBuild { padding-inline: 8px; }
+  #blenderDialog footer #bwEngine { display: none; }
+}
+@media(max-width:510px) {
+  #blenderDialog .bw-grid { display: flex; flex-direction: column; }
+  #blenderDialog .bw-center { order: -1; flex: 0 0 max(300px,50vh); }
+  #bwReference { flex: .55; }
+  #bwRecipe, #bwOutput { flex: none; }
+  #blenderDialog #bwName { order: 1; flex-basis: 100%; }
+}
+#blenderDialog #bwPickFile { display: block; text-align: left; width: 100%; color: var(--mint); background: #97edda0b; border: 1px dashed #97edda3b; }
+#bwTemplate { margin-top: 10px; padding-block: 10px; border-top: 1px solid var(--line); }
+#bwTemplate #bwTemplateName { margin-block: 9px; }
+#blenderDialog #bwSaveTemplate { width: 100%; color: var(--mint); background: #97edda13; }
+#bwSamples .bw-download { max-width: 100%; display: block; }
+#blenderDialog #bwContact {
+  display: block; width: 100%; margin: 6px 0 10px; height: auto; padding: 8px;
+  background: #291f25; border: 1px solid #ee80855c; color: #ffafb2; line-height: 1.5;
+}
+#blenderDialog #bwContact[aria-pressed="true"] { background: #4c2832; border-color: #ff868d99; }
+#blenderDialog #bwContact[hidden] { display: none; }
+#bwFiles #bwSheet { display: block; width: 100%; margin-bottom: 6px; }

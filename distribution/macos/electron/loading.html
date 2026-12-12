@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Juu Studio Canvas</title>
+<style>
+  body { margin:0; height:100vh; display:grid; place-content:center; justify-items:center;
+    color:#f3f6fb; font: 14px -apple-system, sans-serif; -webkit-app-region:drag;
+    background:radial-gradient(ellipse at 50% 43%, #071a2b, #000 60%); user-select:none }
+  svg { filter:drop-shadow(0 4px 16px #38bdf855) }
+  h1 { font-size:21px; font-weight:600; letter-spacing:-.5px; margin:20px 0 9px }
+  p { margin:0; color:#95adc1; font-size:13px }
+  div { width:128px; background:#ffffff12; height:2px; border-radius:4px; margin:26px 0; overflow:hidden }
+  div::after { content:""; display:block; height:100%; background:#7dd3fc; animation:start 1.4s ease-in-out infinite }
+  @keyframes start { from { transform:translateX(-100%) } to { transform:translateX(100%) } }
+  @media (prefers-reduced-motion:reduce) { div::after { animation:none } }
+</style>
+<svg width="52" height="52" viewBox="0 0 52 52" fill="none" aria-hidden="true">
+  <path d="M26 5L49 28L26 51L3 28Z" fill="#2199ec"/>
+  <path d="M26 2L49 25L26 48L3 25Z" fill="#9ce8ff"/>
+  <path d="M26 10L41 25L26 40L11 25Z" fill="#0b1b30"/>
+  <path d="M26 19L32 25L26 31L20 25Z" fill="#bcf5ff"/>
+</svg>
+<h1>Juu Studio Canvas</h1>
+<p>正在打开本机工程…</p>
+<div></div>
+</html>

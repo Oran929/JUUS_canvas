@@ -9,11 +9,14 @@ const names = { A: "安坐狐狸", B: "眯眼狐狸" };
 const originalFiles = { A: "fox_test_001.png", B: "fox_test_002.png" };
 const statusNames = { pending: "等待出图", completed: "已回填", cancelled: "已取消" };
 const defaultAgents = ["Codex", "Antigravity"];
+const imageLabel = agent => ({ Codex: "OpenAI", Antigravity: "Nano Banana" })[agent] || agent;
+const requestAgent = payload => payload.mode === "image" ? payload.imageAgent || payload.agent : payload.agent;
 const draftPrefix = "juu:fox-canvas:chat:3:";
 const migratedKey = "juu:fox-canvas:chat:legacy-owner";
 const panelKey = "juu:fox-canvas:agent-open:1";
 const projectDrafts = new Map();
-const emptyDraft = projectId => ({ projectId, baseId: null, references: [], sketch: null, sketchesByBase: {}, agent: "Codex", messages: {}, outbox: {} });
+const emptyDraft = projectId => ({ projectId, baseId: null, references: [], sketch: null, sketchesByBase: {},
+  agent: "Codex", imageAgent: "Codex", skill: "auto", messages: {}, outbox: {} });
 let draft = emptyDraft(null);
 const sendKey = (agent, projectId = draft.projectId) => projectId + "/" + agent;
 
@@ -41,7 +44,7 @@ function legacyDraft(snapshot) {
       messages[name] = message.text;
     }
   }
-  return { ...emptyDraft(snapshot.projectId), agent, baseId: old.baseId, references: StudioBoard.referencesFor(old), messages, outbox };
+  return { ...emptyDraft(snapshot.projectId), agent, imageAgent: agent, baseId: old.baseId, references: StudioBoard.referencesFor(old), messages, outbox };
 }
 
 function activateDraft(snapshot) {
@@ -54,6 +57,8 @@ function activateDraft(snapshot) {
     const migrated = saved ? null : legacyDraft(snapshot);
     const stored = saved || migrated;
     next = { ...emptyDraft(projectId), ...stored, references: StudioBoard.referencesFor(stored), projectId };
+    // Existing projects used one provider for both tasks. Split the preference only once.
+    if (!stored?.imageAgent) next.imageAgent = next.agent;
     delete next.reference;
     delete next.placement;
     projectDrafts.set(projectId, next);
@@ -65,6 +70,8 @@ function activateDraft(snapshot) {
   if (!previous.projectId && Object.keys(previous.messages).length) {
     Object.assign(next.messages, previous.messages);
     next.agent = previous.agent;
+    next.imageAgent = previous.imageAgent;
+    next.skill = previous.skill;
     saveDraft(next);
   }
   draft = next;
@@ -85,7 +92,7 @@ const sendErrors = {};
 let state = { projectId: "default", project: "正在打开…", projects: [], nodes: [], deletedNodes: {}, tasks: [], finalId: null, turns: [], providers: {} };
 let mode = "select", activeTask = null, online = false;
 let renamingProject = false, projectMenuOpen = false, agentMenuOpen = false;
-let logSignature = "", logAgent = null;
+let logSignature = "", logProject = null;
 let requestedCompare = null, pendingProjectChange = null;
 let signature = "", readCounter = 0, renderedCounter = 0, toastTimer;
 let editPlacement = null, editReference = null, placementAspect = 1, editDrag = null, composeEpoch = 0;
@@ -97,6 +104,7 @@ const directionTitles = new Map();
 const isDefaultOriginal = node => node && node.source === "原稿" && !node.parentId && !!names[node.id];
 const nameFor = node => node.variantTitle || directionTitles.get(node.id) || (isDefaultOriginal(node) ? names[node.id] : "") || node.source || "改图版本";
 const nodeLabel = id => id ? (nodeFor(id)?.label || state.deletedNodes[id]?.label || "—") : "无底稿";
+const baseLabel = id => id ? "底稿 " + nodeLabel(id) : "无底稿";
 const clamp = (v, low, high) => Math.max(low, Math.min(high, v));
 
 // Initialize pure-black ambient dithered marine-creature canvas
@@ -167,11 +175,39 @@ function agentList() {
   return merged;
 }
 
+function agentBusy(agent) {
+  return state.turns.some(t => t.status === "running" && (t.activeAgent || t.agent) === agent)
+    || Object.values(draft.outbox).some(p => sending.has(sendKey(p.agent)) && requestAgent(p) === agent);
+}
+
 function agentStatusFor(agent) {
-  const running = state.turns.some(t => t.agent === agent && t.status === "running") || sending.has(sendKey(agent));
+  const running = agentBusy(agent);
   if (running) return { code: "running", label: "处理中" };
   if (online && state.providers?.[agent]?.available) return { code: "ready", label: "就绪" };
   return { code: "offline", label: online ? "未接通" : "离线" };
+}
+
+function renderRouting() {
+  const image = $("imageAgent");
+  image.value = draft.imageAgent;
+  image.title = "通过 " + draft.imageAgent + " CLI 生成图片，按项目记住选择";
+  image.dataset.status = agentStatusFor(draft.imageAgent).code;
+  const skill = $("turnSkill");
+  const choices = state.skills || [];
+  const available = choices.find(s => s.name === draft.skill);
+  const missing = !available && !["auto", "none"].includes(draft.skill);
+  const catalog = JSON.stringify([choices, missing ? draft.skill : null]);
+  if (skill.dataset.catalog !== catalog) {
+    skill.replaceChildren(new Option("自动", "auto"), ...choices.map(s => new Option(s.title, s.name)),
+      new Option("本轮关闭", "none"));
+    if (missing) skill.add(new Option("已失效", draft.skill));
+    skill.dataset.catalog = catalog;
+  }
+  skill.value = draft.skill;
+  skill.dataset.status = missing ? "offline" : "ready";
+  skill.title = missing ? "此技能已不可用，请重新选择" : available?.description ||
+    (draft.skill === "none" ? "本轮不加载工作室技能" :
+      choices.length ? "按本轮内容自动匹配工作室技能，也可指定一项" : "未找到工作室技能库");
 }
 
 function renderAgentMenu() {
@@ -217,9 +253,9 @@ function setAgentOpen(open, { focusInput = false } = {}) {
   $("agentToggle").setAttribute("aria-expanded", String(agentOpen));
   try { localStorage.setItem(panelKey, String(agentOpen)); } catch {}
   updatePanelInset();
-  if (agentOpen && focusInput) {
-    setTimeout(() => $("instruction").focus(), 90);
-  }
+  // Focus before the transition. A delayed focus can steal the next drawing
+  // gesture and send its undo shortcut to the text field.
+  if (agentOpen && focusInput) $("instruction").focus({ preventScroll: true });
 }
 
 function connection(connected) {
@@ -236,21 +272,27 @@ function connection(connected) {
 function updateCreate() {
   const agent = draft.agent;
   const provider = state.providers?.[agent];
-  const running = state.turns.some(t => t.agent === agent && t.status === "running");
+  const running = agentBusy(agent);
+  const imageAvailable = online && state.providers?.[draft.imageAgent]?.available;
+  const imageBusy = agentBusy(draft.imageAgent);
+  const missingSkill = $("turnSkill").dataset.status === "offline";
   const anyRunning = state.turns.some(t => t.status === "running") || agentList().some(name => sending.has(sendKey(name)));
   document.body.dataset.agentBusy = String(anyRunning);
   const available = online && provider?.available === true;
-  const disabled = !available || !draft.messages[agent]?.trim()
-    || sending.has(sendKey(agent)) || running || !!draft.outbox[agent];
-  $("create").disabled = disabled;
-  $("generate").disabled = disabled;
+  const disabled = !draft.messages[agent]?.trim() || missingSkill || !!draft.outbox[agent];
+  $("create").disabled = disabled || !available || running;
+  $("generate").disabled = disabled || !imageAvailable || imageBusy;
   let hint = "";
   if (!online) hint = "本地服务未连接，输入会保留在这台设备。";
-  else if (!available) hint = provider?.reason || (agent + " 尚未接通，可以先写下草稿。");
-  else if (sending.has(sendKey(agent))) hint = "正在发送给 " + agent + "…";
-  else if (running) hint = agent + " 正在处理上一条消息。";
+  else if (missingSkill) hint = "此技能已不可用，请重新选择。";
+  else if (sending.has(sendKey(agent))) hint = "正在发送…";
   else if (draft.outbox[agent]) hint = "请先确认上一条消息的发送结果。";
   else if (sendErrors[sendKey(agent)]) hint = sendErrors[sendKey(agent)];
+  else if (!available) hint = imageAvailable ? agent + " 未接通，仍可单张直出。" :
+    provider?.reason || (agent + " 尚未接通，可以先写下草稿。");
+  else if (running) hint = agent + " 正在处理中。";
+  else if (!imageAvailable) hint = imageLabel(draft.imageAgent) + " 未接通，仍可讨论设计。";
+  else if (imageBusy) hint = imageLabel(draft.imageAgent) + " 正在忙，可以继续讨论。";
   $("createHint").textContent = hint;
 }
 
@@ -273,6 +315,9 @@ function updateSketch(strokes) {
 
 const board = new window.StudioBoard($("stage"), {
   onDelete: deleteNode,
+  makeModel: (model, card) => modelCards.make(model, card),
+  removeModel: card => modelCards.remove(card),
+  onModelMove: (id, position) => modelCards.move(id, position),
   onBase(id) {
     if (!nodeFor(id)) return;
     selectBase(id); mode = "select"; activeTask = null; clearCanvasLink();
@@ -335,7 +380,6 @@ const board = new window.StudioBoard($("stage"), {
   onTask(id) {
     const turn = state.turns.find(t => t.id === id);
     if (turn) {
-      chooseAgent(turn.agent);
       setAgentOpen(true);
       const row = Array.from($("chatLog").children).find(item => item.dataset.turnId === turn.id);
       row?.scrollIntoView({ block: "nearest" });
@@ -345,6 +389,20 @@ const board = new window.StudioBoard($("stage"), {
   onZoom(value) { $("zoomValue").textContent = Math.round(value * 100) + "%"; },
   onTransform(tx, ty) { abyss?.setParallax(tx, ty); }
 });
+
+const modelContext = {
+  board, request, post, notify, renderBoard, nameFor,
+  getState: () => state,
+  getBase: () => draft.baseId,
+  getAgent: () => draft.agent,
+  afterWrite() {
+    renderedCounter = ++readCounter;
+    return refresh();
+  }
+};
+const modelEditor = window.ModelEditor.create(modelContext);
+const blenderWorkshop = window.BlenderWorkshop.create(modelContext);
+const modelCards = window.ModelCards.create({...modelContext, editor: modelEditor, workshop: blenderWorkshop});
 
 function setMode(next) {
   if (next === "sketch" && !nodeFor(draft.baseId)) return;
@@ -356,7 +414,7 @@ function renderBoard() {
     const move = pendingNodeMoves.get(state.projectId + "/" + node.id);
     return move ? { ...node, boardPosition: move.position } : node;
   }) : state.nodes;
-  board.setData({ ...state, nodes }, { baseId: draft.baseId, references: draft.references, sketch: draft.sketch, mode, taskId: activeTask });
+  board.setData({ ...state, nodes, models: modelCards.items() }, { baseId: draft.baseId, references: draft.references, sketch: draft.sketch, mode, taskId: activeTask });
   document.querySelectorAll(".tool[data-mode]").forEach(el => {
     const active = el.dataset.mode === mode;
     el.classList.toggle("active", active); el.setAttribute("aria-pressed", active);
@@ -370,7 +428,7 @@ function renderBoard() {
   $("pickRef").setAttribute("aria-pressed", String(mode === "mark"));
   $("pickRef").querySelector("span").textContent = mode === "mark" ? "完成圈选" : (draft.references.length ? "继续圈选" : "圈选参考");
   $("stageHint").textContent = {
-    select: "点击选底稿 · 拖动图卡调整位置 · " + shortcutModifier + "K 呼出或收起 Agent 弹窗",
+    select: state.models?.length ? "拖动标题移动模型 · 拖动模型旋转 · 滚轮缩放" : "点击选底稿 · 拖动图卡调整位置 · " + shortcutModifier + "K 呼出或收起 Agent 弹窗",
     mark: "在同一张或不同图片上连续拖出参考范围 · Esc 完成",
     sketch: "在底稿上拖动绘制 · Esc 完成",
     pan: "拖动画布自由浏览 · 滚轮缩放"
@@ -463,7 +521,7 @@ function renderProjectList() {
     const check = element("span", undefined, "project-item-check");
     if (item.active) check.innerHTML = '<svg aria-hidden="true"><use href="#i-check"/></svg>';
     const name = element("span", item.name, "project-item-name");
-    const count = element("span", item.nodeCount + " 张图", "project-item-count");
+    const count = element("span", item.nodeCount + " 张图" + (item.modelCount ? " · " + item.modelCount + " 个模型" : ""), "project-item-count");
     row.append(check, name, count);
     row.addEventListener("click", () => {
       if (item.active) { setProjectMenuOpen(false); return; }
@@ -716,7 +774,7 @@ function render() {
   document.title = projectName + " · Juu Canvas";
   const histCrumb = document.querySelector("#historyDialog .breadcrumb");
   if (histCrumb) histCrumb.textContent = projectName;
-  if ($("emptyCanvas")) $("emptyCanvas").hidden = !online || state.nodes.length > 0;
+  if ($("emptyCanvas")) $("emptyCanvas").hidden = !online || state.nodes.length > 0 || !!state.models?.length;
   if (projectMenuOpen) renderProjectList();
   renderBoard();
   const base = nodeFor(draft.baseId);
@@ -736,6 +794,7 @@ function render() {
   $("handoff").disabled = !base;
   renderReferences();
   renderAgentMenu();
+  renderRouting();
   $("instructionLabel").textContent = "给 " + draft.agent + " 发消息";
   renderChat();
   updateCreate();
@@ -855,6 +914,10 @@ function acknowledge(payload) {
   delete owner.outbox[payload.agent];
   delete sendErrors[sendKey(payload.agent, payload.projectId)];
   if (owner.messages[payload.agent]?.trim() === payload.text) owner.messages[payload.agent] = "";
+  if (payload.skill && owner.skill === payload.skill) {
+    owner.skill = "auto";
+    if (draft === owner) renderRouting();
+  }
   if (draft === owner && draft.agent === payload.agent) $("instruction").value = owner.messages[payload.agent] || "";
   saveDraft(owner);
 }
@@ -899,7 +962,6 @@ function openRequestedComparison() {
     notify("这个链接指向的方向组尚不可用。");
     return;
   }
-  chooseAgent(turn.agent);
   const log = $("chatLog");
   const row = Array.from(log.children).find(item => item.dataset.turnId === turn.id);
   if (row) log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top;
@@ -1003,19 +1065,48 @@ function showTurn(turn) {
   const section = element("article", undefined, "chat-turn");
   section.dataset.turnId = turn.id;
   const top = element("header", undefined, "message-head is-user");
-  const context = ["底稿 " + nodeLabel(turn.baseId)];
+  const context = [baseLabel(turn.baseId)];
   if (StudioBoard.referencesFor(turn).length) context.push(referenceSummary(turn));
   if (turn.mode === "image") context.push("直接出图");
   top.append(element("small", context.join(" · ")));
   if (turn.sketch) top.append(button("查看手绘 " + turn.sketch.strokes.length + " 笔", "link-button", () => previewSketch(turn.sketch)));
   section.append(top, element("div", turn.text, "chat-text chat-user"));
   const author = element("header", undefined, "message-head is-agent");
-  author.append(makeAgentAvatar(), element("span", turn.agent));
-  section.append(author);
-  if (turn.reply) section.append(element("div", turn.reply, "chat-text chat-reply"));
   const directions = StudioBoard.directionsFor(turn);
-  if (turn.status === "running" && !directions.length)
-    section.append(element("p", turn.mode === "image" ? "正在出图…" : "正在处理…", "chat-state"));
+  const image = turn.imageAgent || turn.agent;
+  author.append(makeAgentAvatar());
+  if (turn.directImage) {
+    author.append(element("span", "直出 · " + imageLabel(image), "message-route"));
+  } else {
+    author.append(element("span", "主 Agent · " + turn.agent));
+  }
+  if (!turn.directImage && (directions.length || turn.imageBrief || (turn.mode === "image" && turn.status !== "done")))
+    author.append(element("span", "生图 · " + imageLabel(image), "message-route"));
+  if (turn.skills?.length) {
+    const names = turn.skills.map(name => state.skills?.find(s => s.name === name)?.title || name);
+    author.append(element("span", "技能 · " + names.join("、"), "message-skills"));
+  }
+  section.append(author);
+  if (turn.imageBrief && turn.status !== "running") {
+    const details = element("details", undefined, "chat-brief");
+    details.append(element("summary", "主 Agent 整理的绘图要求"),
+      element("div", turn.imageBrief, "chat-text chat-reply"));
+    if (turn.status === "error") {
+      details.open = true;
+      details.append(button("放回绘图要求，核对素材后可直接出图", "link-button chat-retry", () => {
+        if ($("instruction").value.trim()) return notify("请先保存输入框中的草稿。");
+        $("instruction").value = draft.messages[draft.agent] = turn.imageBrief;
+        saveDraft(); updateCreate(); $("instruction").focus();
+      }));
+    }
+    section.append(details);
+  }
+  if (turn.reply) section.append(element("div", turn.reply, "chat-text chat-reply"));
+  if (turn.status === "running" && !directions.length) {
+    const drawing = turn.activeAgent ? turn.activeAgent === image
+      && (turn.agent !== image || turn.mode === "image") : turn.mode === "image";
+    section.append(element("p", drawing ? imageLabel(image) + " 正在出图…" : "正在处理…", "chat-state"));
+  }
   if (turn.status === "error") {
     section.append(element("p", turn.error || "本轮未能完成。", "chat-state chat-error"));
     const restore = button("将消息放回输入框", "link-button chat-retry", () => {
@@ -1034,29 +1125,31 @@ function showTurn(turn) {
 
 function renderChat() {
   const agent = draft.agent;
-  const turns = state.turns.filter(turn => turn.agent === agent);
-  const pending = draft.outbox[agent];
-  const stamp = JSON.stringify([draft.projectId, agent, turns, pending, sending.has(sendKey(agent)), sendErrors[sendKey(agent)], state.nodes.map(n => [n.id, n.label, n.variantTitle, n.url]), online, state.providers?.[agent]?.available]);
+  const turns = state.turns;
+  const queue = Object.values(draft.outbox).filter(p => !turns.some(t => t.id === p.id));
+  const stamp = JSON.stringify([draft.projectId, agent, turns, queue, state.skills, state.providers,
+    queue.map(p => [sending.has(sendKey(p.agent)), sendErrors[sendKey(p.agent)]]),
+    state.nodes.map(n => [n.id, n.label, n.variantTitle, n.url]), online]);
   if (stamp === logSignature) return;
   logSignature = stamp;
   const log = $("chatLog");
-  const atEnd = logAgent !== agent || log.scrollHeight - log.scrollTop - log.clientHeight < 50;
+  const atEnd = logProject !== draft.projectId || log.scrollHeight - log.scrollTop - log.clientHeight < 50;
   const oldTop = log.scrollTop;
-  logAgent = agent;
-  log.setAttribute("aria-label", agent + " 对话记录");
+  logProject = draft.projectId;
   log.replaceChildren();
-  if (!turns.length && !pending) log.append(element("p", "和 " + agent + " 讨论当前底稿，或直接描述画面出图。", "chat-empty"));
+  if (!turns.length && !queue.length) log.append(element("p", "和 " + agent + " 讨论设计，或用「直接出图」跳过对话。切换主 Agent 后仍可接着聊。", "chat-empty"));
   for (const turn of turns) log.append(showTurn(turn));
-  if (pending && !turns.some(t => t.id === pending.id)) {
+  for (const pending of queue) {
+    const key = sendKey(pending.agent);
     const box = element("article", undefined, "chat-turn");
-    const context = ["底稿 " + nodeLabel(pending.baseId), referenceSummary(pending),
+    const context = [requestAgent(pending), baseLabel(pending.baseId), referenceSummary(pending),
       pending.sketch && "手绘 " + pending.sketch.strokes.length + " 笔"].filter(Boolean).join(" · ");
     box.append(element("header", context, "message-head is-user"), element("div", pending.text, "chat-text chat-user"));
-    if (sending.has(sendKey(agent))) box.append(element("p", "正在发送…", "chat-state"));
+    if (sending.has(key)) box.append(element("p", "正在发送…", "chat-state"));
     else {
-      box.append(element("p", sendErrors[sendKey(agent)] || "发送结果待确认。重试会使用原消息编号。", "chat-state chat-error"));
+      box.append(element("p", sendErrors[key] || "发送结果待确认。重试会使用原消息编号。", "chat-state chat-error"));
       const retry = button("重试原消息", "link-button chat-retry", () => deliver(pending));
-      retry.disabled = !online || !state.providers?.[agent]?.available;
+      retry.disabled = !online || !state.providers?.[requestAgent(pending)]?.available;
       box.append(retry);
     }
     log.append(box);
@@ -1068,6 +1161,7 @@ function createTurn(mode) {
   if ((mode === "image" ? $("generate") : $("create")).disabled) return;
   const agent = draft.agent;
   const payload = { id: crypto.randomUUID(), projectId: draft.projectId, agent, baseId: draft.baseId,
+    imageAgent: draft.imageAgent, skill: draft.skill,
     references: draft.references, sketch: draft.sketch, text: draft.messages[agent].trim(), mode };
   draft.outbox[agent] = payload; saveDraft();
   setMode("select");
@@ -1078,8 +1172,8 @@ async function deliver(payload) {
   const { id, agent, projectId } = payload;
   const owner = draft;
   const key = sendKey(agent, projectId);
-  if (projectId !== owner.projectId || owner.outbox[agent]?.id !== id || owner.agent !== agent
-      || !online || !state.providers?.[agent]?.available || sending.has(key)) return;
+  if (projectId !== owner.projectId || owner.outbox[agent]?.id !== id
+      || !online || !state.providers?.[requestAgent(payload)]?.available || sending.has(key)) return;
   sending.add(key); delete sendErrors[key]; renderChat(); updateCreate();
   try {
     const turn = await post("/api/chat", payload);
@@ -1092,7 +1186,8 @@ async function deliver(payload) {
   } catch (error) {
     if (owner.outbox[agent]?.id === id) {
       sendErrors[key] = error.message;
-      if (error.httpStatus >= 400 && error.httpStatus < 500) delete owner.outbox[agent];
+      // The local chat route returns 503 before enqueueing if a required CLI is missing.
+      if ((error.httpStatus >= 400 && error.httpStatus < 500) || error.httpStatus === 503) delete owner.outbox[agent];
       else sendErrors[key] = "发送结果待确认。恢复连接后可重试原消息。";
       saveDraft(owner);
     }
@@ -1198,11 +1293,28 @@ $("undoSketch").addEventListener("click", undoStroke);
 $("clearSketch").addEventListener("click", () => updateSketch([]));
 
 function chooseAgent(agent) {
-  if (!agentList().includes(agent)) return;
+  if (!agentList().includes(agent) || draft.agent === agent) return;
+  // Preserve older per-agent drafts if both have text. New drafts follow the conversation.
+  if (!draft.outbox[draft.agent] && !draft.messages[agent]) {
+    draft.messages[agent] = draft.messages[draft.agent] || "";
+    delete draft.messages[draft.agent];
+  }
   draft.agent = agent;
   $("instruction").value = draft.messages[agent] || "";
   saveDraft(); render();
 }
+
+$("imageAgent").addEventListener("change", e => {
+  draft.imageAgent = e.target.value;
+  delete sendErrors[sendKey(draft.agent)];
+  saveDraft(); renderRouting(); updateCreate();
+});
+
+$("turnSkill").addEventListener("change", e => {
+  draft.skill = e.target.value;
+  delete sendErrors[sendKey(draft.agent)];
+  saveDraft(); renderRouting(); updateCreate();
+});
 
 $("agentSelectBtn").addEventListener("click", e => {
   e.stopPropagation();
@@ -1270,6 +1382,17 @@ document.addEventListener("pointerdown", e => {
 // Upload image onto current canvas (dock button, empty-canvas button, or drag-and-drop)
 $("uploadImageBtn").addEventListener("click", () => $("uploadImageInput").click());
 $("emptyUploadBtn").addEventListener("click", () => $("uploadImageInput").click());
+$("uploadModelBtn").addEventListener("click", () => $("uploadModelInput").click());
+$("emptyModelBtn").addEventListener("click", () => $("uploadModelInput").click());
+$("blenderBtn").addEventListener("click", () => blenderWorkshop.open());
+$("emptyBlenderBtn").addEventListener("click", () => blenderWorkshop.open());
+$("newDesignBtn").addEventListener("click", () => modelEditor.open());
+$("emptyDesignBtn").addEventListener("click", () => modelEditor.open());
+$("uploadModelInput").addEventListener("change", e => {
+  const file = e.target.files?.[0];
+  e.target.value = "";
+  if (file) modelCards.upload(file);
+});
 $("emptyAgentBtn").addEventListener("click", () => setAgentOpen(true, { focusInput: true }));
 $("uploadImageInput").addEventListener("change", async e => {
   const file = e.target.files?.[0];
@@ -1280,10 +1403,14 @@ $("designCanvas").addEventListener("dragover", e => {
   if (e.dataTransfer?.types?.includes("Files")) e.preventDefault();
 });
 $("designCanvas").addEventListener("drop", async e => {
-  const file = [...(e.dataTransfer?.files || [])].find(f => /^image\/(png|jpeg|webp)$/.test(f.type));
-  if (!file) return;
+  const files = [...(e.dataTransfer?.files || [])];
+  if (!files.length) return;
   e.preventDefault();
-  await uploadCanvasImage(file);
+  const model = files.find(file => /\.(stl|glb)$/i.test(file.name));
+  if (model) return modelCards.upload(model, e);
+  const file = files.find(f => /^image\/(png|jpeg|webp)$/.test(f.type));
+  if (file) await uploadCanvasImage(file);
+  else notify("请拖入 PNG、JPEG、WebP 图片，或 STL、GLB 模型。");
 });
 
 $("zoomOut").addEventListener("click", () => board.zoomBy(1 / 1.15));
@@ -1407,13 +1534,12 @@ $("instruction").addEventListener("keydown", e => {
 
 // Global shortcuts: ⌘K / Ctrl+K toggles Agent popup; Esc collapses popup; V/H/M switch canvas tools
 window.addEventListener("keydown", e => {
+  if (document.querySelector("dialog[open]")) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     setAgentOpen(!agentOpen, { focusInput: !agentOpen });
     return;
   }
-  const hasDialog = !!document.querySelector("dialog[open]");
-  if (hasDialog) return;
   if (e.key === "Escape") {
     if (agentMenuOpen) { setAgentMenuOpen(false); return; }
     if (projectMenuOpen) { setProjectMenuOpen(false); return; }
@@ -1421,7 +1547,7 @@ window.addEventListener("keydown", e => {
     if (agentOpen) { setAgentOpen(false); return; }
   }
   const tag = document.activeElement?.tagName;
-  if (tag === "TEXTAREA" || tag === "INPUT") return;
+  if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return;
   if (mode === "sketch" && (e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") {
     e.preventDefault(); undoStroke(); return;
   }

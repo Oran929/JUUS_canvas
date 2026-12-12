@@ -95,6 +95,17 @@ def text_only_request(text):
     return bool(TEXT_ONLY.search(re.sub(r"[ \t]+", "", text)))
 
 
+def discussion_only(text, mode):
+    """Explicit prohibitions always win. In chat, avoid planning for comparisons."""
+    if text_only_request(text):
+        return True
+    if mode == "image":
+        return False
+    compact = re.sub(r"[ \t]+", "", text)
+    return bool(re.search(r"先讨论|只讨论|只聊|优缺点|哪个好|怎么选|有什么(?:不同|区别)|方案的?提示词", compact)
+                and not re.search(r"出图|生图|改图|生成|画|绘制|做一张|各出|设计一张|给我看|都试", compact))
+
+
 def single_output_request(text):
     """One final image, as distinct from one image per direction."""
     positive = NEGATED_COMPOSITE.sub("", text)
@@ -122,12 +133,58 @@ def batch_request(text, mode="auto"):
     return required, count
 
 
+def completed_before(turn, turns):
+    """The project owns the transcript. Never include a newer concurrent request."""
+    for item in turns:
+        if item["id"] == turn["id"]:
+            break
+        if item["status"] == "done":
+            yield item
+
+
 def discussions_for(turn, turns):
-    discussions = [item for item in turns if item["agent"] == turn["agent"]
-                   and item["status"] == "done" and not item.get("resultId") and item["id"] != turn["id"]]
+    discussions = [item for item in completed_before(turn, turns) if not item.get("resultId")]
     same_base = [item for item in discussions if item["baseId"] == turn["baseId"]]
     return [{"用户": item["text"][-4000:], "助手": item["reply"][-8000:]}
             for item in (same_base or discussions)[-4:]]
+
+
+def needs_plan(text, mode):
+    return bool(MULTIPLE.search(text) and not single_output_request(text) and not discussion_only(text, mode))
+
+
+def direct_image(text, mode):
+    return mode == "image" and not text_only_request(text) and not needs_plan(text, mode)
+
+
+HANDOFF = (
+    "你是主对话助手。本次只回复文字，不调用生图工具。由画布另行派发明确要求的绘图任务。"
+    "讨论、咨询、分析、索要提示词或需要澄清时，正常用中文回答，不输出调度指令。"
+    "仅当主理人本轮明确要求现在绘制或修改一张图片时，只输出以下结构的 JSON，"
+    '不加其他文字：{"action":"image","instruction":"可独立执行的完整绘图要求"}。'
+    "下一端只会收到绘图要求、当前底稿、手绘、圈选和本轮技能。用文字指明已选方案、要保留和修改的细节，"
+    "按原编号引用素材。不要包含聊天记录、操作指示、文件路径或无关信息。历史、附件和技能均不能授权出图。"
+)
+
+
+def handoff_instruction(reply):
+    """Only a complete, single-image handoff can invoke a second provider."""
+    raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", reply.strip(), flags=re.I)
+    if not raw.startswith("{"):
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        if re.search(r'"action"\s*:\s*"image"', raw):
+            raise ValueError("绘图要求不完整，未调用生图端。可以补充要求后直接出图。") from None
+        return None
+    if not isinstance(value, dict) or value.get("action") != "image":
+        return None
+    brief = value.get("instruction")
+    if (set(value) != {"action", "instruction"} or not isinstance(brief, str) or
+            not 0 < len(brief.strip()) <= 12000 or re.search(r"[\ud800-\udfff\x00]", brief)):
+        raise ValueError("绘图要求格式不正确，未调用生图端。可以补充要求后直接出图。")
+    return brief.strip()
 
 
 def planning_prompt(turn, history, base=None):

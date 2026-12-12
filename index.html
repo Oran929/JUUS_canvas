@@ -7,12 +7,20 @@
   <title>Juu Studio Canvas</title>
   <link rel="stylesheet" href="studio.css">
   <link rel="stylesheet" href="board.css">
+  <link rel="stylesheet" href="assets/model-viewer.css">
+  <link rel="stylesheet" href="assets/model-cards.css">
+  <link rel="stylesheet" href="assets/model-editor.css">
+  <link rel="stylesheet" href="assets/blender-workshop.css">
   <link rel="stylesheet" href="assets/handoff.css">
   <link rel="stylesheet" href="assets/handoff-review.css">
   <link rel="stylesheet" href="assets/handoff-revision.css">
   <link rel="stylesheet" href="assets/handoff-samples.css">
   <script defer src="ambient.js"></script>
   <script defer src="board.js"></script>
+  <script defer src="assets/model-viewer.js"></script>
+  <script defer src="assets/model-cards.js"></script>
+  <script defer src="assets/model-editor.js"></script>
+  <script defer src="assets/blender-workshop.js"></script>
   <script defer src="assets/handoff-review.js"></script>
   <script defer src="assets/handoff-samples.js"></script>
   <script defer src="assets/handoff-revision.js"></script>
@@ -23,6 +31,13 @@
 <body data-agent-open="true">
   <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
     <defs>
+      <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></symbol>
+      <symbol id="i-workshop" viewBox="0 0 24 24"><path d="m4 7 8-4 8 4v9l-8 5-8-5Zm8 14v-9l8-5M4 7l8 5M4 16l8-4 8 4M12 3v9"/></symbol>
+      <symbol id="i-model" viewBox="0 0 24 24"><path d="M20 10V7l-8-4-9 4v10l9 4 2-1M3 7l9 4 8-4m-8 4v10m7-8v8m-4-4h8"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 5 3 10l5 5M3 10h11a6 6 0 0 1 6 6v2"/></symbol>
+      <symbol id="i-stand" viewBox="0 0 24 24"><path d="M3 13l13-6 5 3v5L8 21l-5-3zM3 13l5 3 13-6M8 16v5m-2.5-6.5 13-6"/></symbol>
+      <symbol id="i-case" viewBox="0 0 24 24"><path d="m4 7 12-4 3 2v13l-12 4-3-2zM4 7l3 2 12-4M7 9v13m2-6v2l8-2.6V13"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
       <symbol id="i-diamond" viewBox="0 0 24 24"><path d="M12 3 21 12 12 21 3 12 12 3Z"/><path d="M12 7.5 16.5 12 12 16.5 7.5 12 12 7.5Z"/></symbol>
       <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3c.7 4.4 2.6 6.3 7 7-4.4.7-6.3 2.6-7 7-.7-4.4-2.6-6.3-7-7 4.4-.7 6.3-2.6 7-7Z"/><path d="M19 3v3m-1.5-1.5h3"/></symbol>
       <symbol id="i-pointer" viewBox="0 0 24 24"><path d="m5 3 14 10-7 1.1L9.5 21 5 3Z"/></symbol>
@@ -52,9 +67,12 @@
     <div id="emptyCanvas" class="empty-canvas glass-surface" hidden>
       <span class="empty-glyph" aria-hidden="true"><svg><use href="#i-sparkle"/></svg></span>
       <h3>空白画布已就绪</h3>
-      <p>上传一张参考底稿，或打开 Agent 描述你想生成的画面。</p>
+      <p>拖入设计图、STL 或 GLB 模型，也可以让 Agent 从描述开始创作。</p>
       <div class="empty-actions">
         <button id="emptyUploadBtn" class="btn glass-pill-btn" type="button"><svg><use href="#i-image"/></svg><span>上传图片</span></button>
+        <button id="emptyModelBtn" class="btn glass-pill-btn" type="button" title="导入 STL 或 GLB"><svg><use href="#i-cube"/></svg><span>导入 3D</span></button>
+        <button id="emptyDesignBtn" class="btn glass-pill-btn" type="button"><svg><use href="#i-model"/></svg><span>建模</span></button>
+        <button id="emptyBlenderBtn" class="btn glass-pill-btn" type="button" title="Blender 工坊"><svg><use href="#i-workshop"/></svg><span>工坊</span></button>
         <button id="emptyAgentBtn" class="primary" type="button"><svg><use href="#i-sparkle"/></svg><span>Agent</span></button>
       </div>
     </div>
@@ -142,6 +160,16 @@
         <svg><use href="#i-image"/></svg><span class="sr-only">上传图片</span>
       </button>
       <input id="uploadImageInput" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <button id="uploadModelBtn" class="tool" type="button" title="导入 3D 模型 · STL / GLB" aria-label="导入 3D 模型">
+        <svg><use href="#i-cube"/></svg><span>3D</span>
+      </button>
+      <input id="uploadModelInput" type="file" accept=".stl,.glb" hidden>
+      <button id="newDesignBtn" class="tool" type="button" title="新建参数化模型 (⌘⇧M)">
+        <svg><use href="#i-model"/></svg><span>建模</span>
+      </button>
+      <button id="blenderBtn" class="tool" type="button" title="Blender 工坊 · 造型、分割与打样 (⌘⇧B)" aria-label="Blender 工坊">
+        <svg><use href="#i-workshop"/></svg><span>工坊</span>
+      </button>
       <button id="handoff" class="tool" type="button" title="当前版本的建模交接" aria-label="建模交接" disabled>
         <svg><use href="#i-branch"/></svg><span class="sr-only">建模交接</span>
       </button>
@@ -156,22 +184,22 @@
     <header class="inspector-head">
       <div class="inspector-title">
         <span class="inspector-glyph" aria-hidden="true"><svg><use href="#i-sparkle"/></svg></span>
-        <h2>Agent</h2>
+        <h2>主 Agent</h2>
       </div>
       <div class="agent-picker">
-        <button id="agentSelectBtn" class="agent-select-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="agentMenu" title="切换对话 Agent">
+        <button id="agentSelectBtn" class="agent-select-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="agentMenu" title="普通发送会带上本项目的近期对话，包括另一位助手的历史。切换主 Agent 不会改变生图模型。">
           <i id="agentStatusDot" class="agent-status-dot" aria-hidden="true"></i>
           <span id="currentAgentName">Codex</span>
           <svg><use href="#i-chevron"/></svg>
         </button>
-        <div id="agentMenu" class="agent-menu glass-panel" role="menu" aria-label="选择 Agent" hidden></div>
+        <div id="agentMenu" class="agent-menu glass-panel" role="menu" aria-label="选择主 Agent" hidden></div>
       </div>
       <button id="closeAgent" class="icon-button glass-icon" type="button" aria-label="收起 Agent 弹窗" title="收起弹窗 (Esc)">
         <svg><use href="#i-x"/></svg>
       </button>
     </header>
 
-    <div id="chatLog" class="chat-log" role="log" aria-label="当前助手的对话记录" aria-live="polite" aria-relevant="additions text" tabindex="0"></div>
+    <div id="chatLog" class="chat-log" role="log" aria-label="本项目对话记录" aria-live="polite" aria-relevant="additions text" tabindex="0"></div>
 
     <div class="composer-shell">
       <div class="chat-context">
@@ -186,11 +214,30 @@
         <ol id="refList" class="ref-list" aria-label="本轮圈选参考" hidden></ol>
       </div>
 
+      <div class="chat-routing">
+        <label>
+          <span>生图</span>
+          <select id="imageAgent" aria-label="生图模型">
+            <option value="Codex">OpenAI</option>
+            <option value="Antigravity">Nano Banana</option>
+          </select>
+          <svg aria-hidden="true"><use href="#i-chevron"/></svg>
+        </label>
+        <label>
+          <span>技能</span>
+          <select id="turnSkill" aria-label="本轮工作室技能">
+            <option value="auto">自动</option>
+            <option value="none">本轮关闭</option>
+          </select>
+          <svg aria-hidden="true"><use href="#i-chevron"/></svg>
+        </label>
+      </div>
+
       <section class="composer directions">
         <label id="instructionLabel" for="instruction" class="sr-only">给 Codex 发消息</label>
         <textarea id="instruction" rows="2" maxlength="12000" placeholder="描述想法或修改方向…"></textarea>
         <div class="send-actions">
-          <button id="generate" class="btn glass-pill-btn" type="button" disabled title="直接请当前助手生成图片">
+          <button id="generate" class="btn glass-pill-btn" type="button" disabled title="单张直出只发本轮指令、素材和技能，跳过主 Agent 讨论。多方案需要主 Agent 规划。要接着前面的讨论出图，请用右侧发送键。">
             <svg><use href="#i-sparkle"/></svg><span>直接出图</span>
           </button>
           <button id="create" class="send-orb" type="button" disabled title="发送给当前助手" aria-label="发送消息">
@@ -203,6 +250,142 @@
   </aside>
 
   <div id="notice" role="status" aria-live="polite"></div>
+
+  <dialog id="designDialog" class="glass-dialog" aria-labelledby="deTitle">
+    <div class="dialog-inner">
+      <header class="de-bar de-top">
+        <h2 id="deTitle"><svg><use href="#i-model"/></svg>参数化建模</h2>
+        <span id="deParent"></span>
+        <input id="deName" maxlength="60" placeholder="模型名称" aria-label="模型名称" autocomplete="off">
+        <div class="de-spacer"></div>
+        <button id="deUndo" title="撤销参数调整 (⌘Z)" aria-label="撤销"><svg><use href="#i-undo"/></svg></button>
+        <button id="deRedo" title="重做参数调整 (⌘⇧Z)" aria-label="重做"><svg><use href="#i-undo"/></svg></button>
+        <button id="deExport" aria-expanded="false" aria-controls="deFiles">导出 <svg><use href="#i-chevron"/></svg></button>
+        <div id="deFiles" hidden>
+          <button id="deSTL">导出 STL 模型</button>
+          <button id="deSCAD">下载 OpenSCAD 源文件</button>
+          <button id="deJSON">下载参数模板 · JSON</button>
+        </div>
+        <button id="deSave" class="de-primary">保存到画布</button>
+        <button id="deClose" aria-label="关闭建模"><svg><use href="#i-x"/></svg></button>
+      </header>
+      <div class="de-work">
+        <aside class="de-left">
+          <h3>建模方式</h3>
+          <div id="deKinds" role="group" aria-label="基础模型">
+            <button data-kind="stand"><svg><use href="#i-stand"/></svg>桌面卡座</button>
+            <button data-kind="cassette"><svg><use href="#i-case"/></svg>共用卡托</button>
+            <button data-kind="assembly"><svg><use href="#i-layers"/></svg>装配预览</button>
+          </div>
+          <div class="de-section" id="deBodyRow" hidden>
+            <label for="deBody">装配主体</label>
+            <select id="deBody"></select>
+            <small>使用已导入的二进制 STL，保留原始装配坐标。</small>
+          </div>
+          <div class="de-section">
+            <label for="deSource">对照设计图</label>
+            <select id="deSource"></select>
+            <button id="deThumb" title="放大设计图" hidden><img id="deImage" alt="对照设计图"></button>
+          </div>
+          <div class="de-section">
+            <div class="de-bar"><h3>项目模板</h3><button id="deImport" class="de-link" title="从 JSON 载入参数模板">导入</button></div>
+            <input id="deImportFile" type="file" accept=".json" hidden>
+            <div id="dePresets"></div>
+            <button id="deNewPreset">＋ 存为模板</button>
+            <form id="dePresetForm" hidden>
+              <input id="dePresetName" placeholder="模板名称" aria-label="模板名称" maxlength="60" required>
+              <div class="de-bar"><button id="deCancelPreset" type="button">取消</button><button id="deSavePreset" class="de-primary">保存</button></div>
+            </form>
+          </div>
+        </aside>
+        <section class="de-center">
+          <div class="de-stage">
+            <div id="deView" data-model-interactive></div>
+            <div id="deViews" class="de-bar" role="group" aria-label="模型视角">
+              <button data-angle="iso">轴测</button><button data-angle="front">正视</button>
+              <button data-angle="side">侧视</button><button data-angle="top">俯视</button>
+            </div>
+            <div id="deLoading" role="status"></div>
+            <div id="deMessage" role="alert" hidden></div>
+            <div id="deReference" hidden><img alt="设计图大图"><button aria-label="收起设计图">收起设计图</button></div>
+            <div id="deMeasure"></div>
+          </div>
+          <div id="deParts" hidden>
+            <div class="de-bar" id="dePartList"></div>
+            <label>分解查看<input type="range" id="deExplode" min="0" max="180" step="1" value="0"><output for="deExplode" id="deSpread">0 mm</output></label>
+            <small>显隐和分解仅用于观察。导出保留原位全部部件，含已启用的占位卡壳。</small>
+          </div>
+          <form id="deAI">
+            <div id="deProposal" hidden aria-live="polite"></div>
+            <textarea id="deInstruction" rows="2" maxlength="1500" aria-label="AI 调参需求" placeholder="比如，把底座加宽 10 mm，保持卡槽净宽不变"></textarea>
+            <div class="de-bar">
+              <select id="deAgent" aria-label="建模助手"><option>Codex</option><option>Antigravity</option></select>
+              <label id="deAttachLabel"><input id="deAttach" type="checkbox">附设计图</label>
+              <div class="de-spacer"></div>
+              <button id="deAsk" type="submit" title="发送参数与需求到所选 Agent，使用该账号额度"><svg><use href="#i-sparkle"/></svg>AI 提案</button>
+            </div>
+          </form>
+        </section>
+        <aside class="de-right">
+          <div class="de-bar"><h3>模型参数</h3><button class="de-link" id="deReset">恢复默认</button></div>
+          <div id="deParams"></div>
+          <div id="deDetail"></div>
+        </aside>
+      </div>
+      <footer class="de-bar"><span id="deEngine"></span><span id="deStatus" role="status"></span></footer>
+    </div>
+  </dialog>
+
+  <dialog id="modelDialog" class="glass-dialog" aria-labelledby="modelTitle">
+    <div class="dialog-inner">
+      <header class="mc-bar">
+        <span id="modelFormat" class="mc-format"></span>
+        <h2 id="modelTitle"></h2>
+        <a id="modelDownload" class="mc-btn" download>导出原件</a>
+        <button id="modelClose" type="button" class="icon-button glass-icon" aria-label="关闭模型审阅"><svg><use href="#i-x"/></svg></button>
+      </header>
+      <div class="mc-workbench">
+        <div class="mc-comparison">
+          <div id="modelReference" hidden>
+            <img id="modelImage" alt="关联设计图" draggable="false" title="滚轮缩放设计图，放大后拖动查看细节">
+            <div class="mc-views" role="group" aria-label="设计图缩放">
+              <button id="refSmaller" aria-label="缩小设计图">−</button>
+              <button id="refFit" title="恢复完整设计图">100%</button>
+              <button id="refLarger" aria-label="放大设计图">＋</button>
+            </div>
+          </div>
+          <div class="mc-preview">
+            <div id="modelView" class="mc-view" data-model-interactive></div>
+            <div class="mc-views" role="group" aria-label="模型视角">
+              <button data-view="iso">轴测</button><button data-view="front">正视</button>
+              <button data-view="side">侧视</button><button data-view="top">俯视</button>
+            </div>
+            <span id="modelHint" role="status"></span>
+          </div>
+        </div>
+        <aside class="mc-panel">
+          <label for="modelSource">对照设计图</label>
+          <select id="modelSource"></select>
+          <div class="mc-bar">
+            <h3 id="modelPinCount">修改标注</h3>
+            <button id="modelPick" class="mc-btn mc-accent">＋ 添加标注</button>
+          </div>
+          <form id="modelEditor" hidden>
+            <label id="modelLocation" for="modelNote"></label>
+            <textarea id="modelNote" maxlength="500" rows="3" placeholder="这里需要怎样调整？" required></textarea>
+            <div class="mc-bar"><button id="modelCancel" class="mc-btn" type="button">取消</button>
+              <button id="modelSave" type="submit" class="mc-btn mc-accent">保存标注</button></div>
+          </form>
+          <div id="modelNotes"></div>
+          <div id="modelError" role="alert"></div>
+        </aside>
+      </div>
+      <footer class="mc-bar">
+        <span id="modelMeasure"></span>
+        <button id="modelDelete" class="mc-btn">移除模型</button>
+      </footer>
+    </div>
+  </dialog>
 
   <dialog id="sketchDialog" class="glass-dialog" aria-labelledby="sketchTitle">
     <div class="dialog-inner">

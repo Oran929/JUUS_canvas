@@ -1,0 +1,36 @@
+.mv-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+}
+.mv-layer > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+}
+.mv-layer > canvas:active { cursor: grabbing; }
+.mv-layer.mv-picking > canvas { cursor: crosshair; }
+.mv-layer button.mv-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  min-width: 23px;
+  height: 23px;
+  padding: 0 5px;
+  border: 1.5px solid #e8fcff;
+  border-radius: 30px;
+  background: #0e4154;
+  color: #f6fdff;
+  font: 650 12px/1 system-ui, sans-serif;
+  cursor: pointer;
+  box-shadow: 0 2px 9px #021f3380;
+}
+.mv-layer button.mv-pin[hidden] { display: none; }
+.mv-layer button.mv-pin:hover, .mv-layer button.mv-pin:focus-visible {
+  z-index: 1;
+  background: #a2e5f9;
+  color: #062b3a;
+  outline: 2px solid #0e4154;
+}

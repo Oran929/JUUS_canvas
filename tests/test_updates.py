@@ -30,6 +30,7 @@ PAYLOAD_FILES = {
     "board.css", "studio.css",
 }
 CANVAS_FEATURES = {
+    "features/studio_skills.py",
     "features/sketch.py", "features/sketch_macos.js", "features/reference_sheet_macos.js",
     "assets/handoff.js", "assets/handoff.css", "assets/handoff-review.js",
     "assets/handoff-review.css", "assets/handoff-export.js",
@@ -37,6 +38,11 @@ CANVAS_FEATURES = {
     "features/handoff_files.py", "features/handoff_revision.py",
     "features/handoff_samples.py", "features/handoff_validation.py",
     "assets/handoff-samples.js", "assets/handoff-samples.css",
+    "features/model_nodes.py", "assets/model-viewer.js", "assets/model-viewer.css",
+    "assets/model-cards.js", "assets/model-cards.css", "assets/three-canvas.min.js",
+    "features/workshop.py", "features/blender_scene.py", "features/print_handoff.py",
+    "assets/blender-workshop.js", "assets/blender-workshop.css",
+    "features/parametric.py", "features/model_designs.py", "assets/model-editor.js", "assets/model-editor.css",
 }
 BASE_VERSION = "1.1.0"
 PROCESS_ENTRY = """
