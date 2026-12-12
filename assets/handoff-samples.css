@@ -1,0 +1,36 @@
+.sm-dialog.glass-dialog {width:min(820px,95vw);max-height:92dvh;background:#161d27}
+.sm-dialog .dialog-inner {padding:clamp(16px,3vw,30px);overflow-wrap:anywhere}
+.sm-dialog h3 {font-size:17px;margin:0}
+.sm-dialog h4 {font-size:14px;margin:0}
+.sm-dialog a {color:var(--ice);text-underline-offset:3px}
+.sm-dialog .breadcrumb {margin:0 0 3px;line-height:1.5}
+.sm-origin,.sm-tools,.sm-plates,.sm-links,.sm-picker,.sm-actions,.sm-section-head,.sm-message {
+  display:flex;flex-wrap:wrap;align-items:center;gap:7px 12px
+}
+.sm-origin {padding:6px 0 14px;border-bottom:1px solid var(--glass-border-strong);font-size:13px}
+.sm-origin strong {color:var(--ice-bright);font-size:15px}
+.sm-tools:not(:empty),.sm-plates:not(:empty) {margin:12px 0}
+.sm-plates button[aria-pressed="true"] {border-color:var(--ice);color:var(--ice-bright)}
+.sm-dialog [data-sm="body"] {display:grid;gap:12px;margin:16px 0}
+.sm-form,.sm-input-block,.sm-selected-images {display:grid;gap:12px;min-width:0}
+.sm-selected-images,.sm-input-block {gap:4px}
+.sm-columns {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
+.sm-picker {align-items:end}.sm-picker .rv-field {flex:1 1 200px;min-width:0}
+.sm-form .rv-field {line-height:1.4}
+.sm-form textarea {resize:vertical}
+.sm-form [type=file] {font-size:12px}
+.sm-section-head h3 {margin-right:auto}.sm-actions {margin-top:5px}
+.sm-data {display:grid;grid-template-columns:minmax(72px,110px) minmax(0,1fr);gap:7px 13px;margin:0;font-size:14px}
+.sm-data dt {color:var(--ink-soft)}.sm-data dd {margin:0;white-space:pre-wrap}
+.sm-images {display:flex;flex-wrap:wrap;gap:10px}
+.sm-images a {display:grid;gap:5px;width:min(100%,235px);font-size:12px}
+.sm-images img {background:#0e141b;object-fit:contain;border:1px solid var(--glass-border);width:100%;max-height:160px;border-radius:5px}
+.sm-result {padding:12px;border:1px solid var(--glass-border-strong);border-radius:7px;display:grid;gap:7px}
+.sm-tip,.sm-result time {margin:0;color:var(--ink-soft);font-size:13px;white-space:pre-wrap}
+.sm-message p {margin:0;color:var(--ice-bright)}.sm-message .sm-error {color:var(--danger)}
+@media(max-width:600px) {
+  .sm-columns {grid-template-columns:1fr}
+  .sm-dialog .dialog-inner {padding:14px}
+  .sm-data {grid-template-columns:70px minmax(0,1fr)}
+  .sm-links a {max-width:100%;overflow-wrap:anywhere}
+}

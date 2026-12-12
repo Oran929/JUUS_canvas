@@ -149,8 +149,9 @@
     }};
   }
 
-  function open(ctx, startAdding = false) {
+  function open(ctx, startAdding = false, linkedSampleId) {
     let mark=ctx.mark, busy=false, local=true, editing=false, attempt=null;
+    let sampleDialog = null;
     const verdictDrafts=new Map();
     const nodes=ctx.nodes;
     const dialog=element("dialog",null,"glass-dialog rv-dialog"); dialog.id="handoffRevisionDialog";
@@ -335,6 +336,28 @@
         a.href=ctx.modelLink(record.modelFileId);a.download=record.modelFileName || "";card.actions.append(a);
       }
     }
+    function openSamples(decisionId, submissionId) {
+      if (busy || editing || sampleDialog?.open) return;
+      async function sync(promise) {
+        mark = await promise;
+        render();
+        return mark;
+      }
+      sampleDialog = window.HandoffSamples.open({
+        ...ctx, mark, decisionId, submissionId,
+        update: (...args) => sync(ctx.update(...args)),
+        reload: ctx.reload && (() => sync(ctx.reload())),
+        returnToModel: () => {
+          const current=latest(mark.review);
+          if (current.decision?.id === decisionId && current.returned?.id === submissionId) {
+            showForm("submission");
+          } else {
+            message("本问题已有后续选择或回挂，请先核对当前模型版本。");
+            get("current").scrollIntoView({block:"nearest"});
+          }
+        }
+      });
+    }
     function historyItem(d,isCurrent) {
       const wrap=element("div",null,"rv-history-item");
       wrap.append(element("strong",(isCurrent?"本次选择 · ":"之前选择 · ")+selectedLabel(d)));
@@ -353,6 +376,7 @@
         if(r.sectionNodeId && nodes.has(r.sectionNodeId))row.append(fullImageLink(nodes.get(r.sectionNodeId),"剖面"));
         if(r.modelFileId && ctx.modelLink){const a=element("a",r.modelFileName || "模型","link-button");a.href=ctx.modelLink(r.modelFileId);a.download=r.modelFileName || "";row.append(a);}
         if(r.note)row.append(element("p",r.note));if(r.result?.note)row.append(element("p","复核意见 · "+r.result.note));
+        if(r.samples?.length)row.append(button("查看打样单",()=>openSamples(d.id,r.id),"link-button","sample-history"));
         wrap.append(row);
       }
       return wrap;
@@ -391,7 +415,12 @@
             current.append(field("复核意见",notes),row);
           }
         }
-        current.append(button(r && !r.result ? "另挂新版" : "回挂新版",()=>showForm("submission"),"btn glass-pill-btn","attach"));
+        const nextActions=element("div",null,"rv-actions");
+        if(r?.result?.verdict==="passed") {
+          nextActions.append(button(r.samples?.length ? "打开打样单" : "发起打样",()=>openSamples(d.id,r.id),"primary","sample"));
+        }
+        nextActions.append(button(r && !r.result ? "另挂新版" : "回挂新版",()=>showForm("submission"),"btn glass-pill-btn","attach"));
+        current.append(nextActions);
       }
       const history=element("details");history.dataset.rv="history-list";history.append(element("summary","选择与回传记录（"+all.length+" 次选择）"));
       for(const [i,decision] of all.entries())history.append(historyItem(decision,i===all.length-1));
@@ -409,9 +438,17 @@
     function canClose() {return !busy && (!editing || confirm("关闭本次未保存的编辑？"));}
     get("close").onclick=()=>{if(canClose())dialog.close();};
     dialog.oncancel=e=>{if(!canClose())e.preventDefault();};
-    dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+    dialog.addEventListener("close",()=>{
+      if(sampleDialog?.open)sampleDialog.close();
+      dialog.remove();
+    },{once:true});
     document.body.append(dialog);render();dialog.showModal();
     if(startAdding)showForm("option");
+    if(linkedSampleId) {
+      const decision=mark.review?.decisions.find(d=>d.submissions.some(r=>r.id===linkedSampleId && r.samples?.length));
+      if(decision)openSamples(decision.id,linkedSampleId);
+      else message("在这条问题里找不到链接的打样单。",true);
+    }
     return dialog;
   }
   window.HandoffRevision={open,stage,defaultRect};

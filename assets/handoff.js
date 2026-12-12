@@ -363,7 +363,7 @@
       if (![...get("source").options].some(o => o.value === node.id)) get("source").add(new Option(node.label,node.id));
       return node;
     }
-    get("revision").onclick = () => {
+    function openRevision(sampleId) {
       if (!canLeaveDraft() || !draft || draft.kind !== "question") return;
       const id = draft.id;
       for (const n of options.getNodes?.() || []) addSource(n);
@@ -371,6 +371,8 @@
         owner, mark: draft, nodes, getNodes: options.getNodes,
         uploadImage: options.uploadReviewImage && (async file => addSource(await options.uploadReviewImage(file))),
         uploadModel: options.uploadReviewModel, modelLink: options.modelLink,
+        sampleLink: options.link && (submissionId => options.link(id, submissionId)),
+        exportSample: options.exportSample && (submissionId => options.exportSample(id, submissionId)),
         reload: options.reloadMark && (async () => {
           const latest = await options.reloadMark(id);
           for (const n of options.getNodes?.() || []) addSource(n);
@@ -383,8 +385,9 @@
           marks = res.handoffMarks.slice();
           return receiveReview(id,marks.find(item => item.id === id));
         }
-      }, !draft.review);
-    };
+      }, !draft.review, sampleId);
+    }
+    get("revision").onclick = () => openRevision();
     get("copy").onclick = async () => {
       const url = options.link(draft.id);
       try { await navigator.clipboard.writeText(url); message("已复制此标注的本机链接。"); }
@@ -464,7 +467,10 @@
     setSource(owner);
     render();
     dialog.showModal();
-    if (options.markId) focusSaved(options.markId);
+    if (options.markId) {
+      focusSaved(options.markId);
+      if (options.sampleId && draft?.id === options.markId && draft.review) openRevision(options.sampleId);
+    }
   }
 
   function close() {

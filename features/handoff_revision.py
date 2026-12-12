@@ -3,24 +3,14 @@ import copy
 import hashlib
 import json
 import re
-
-
-class ReviewError(ValueError):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
+from . import handoff_samples
+from .handoff_validation import ReviewError, attachment, text
 
 
 def identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", value):
         raise ReviewError(400, "改法或操作编号无效。")
     return value
-
-
-def text(value, label, limit, required=True):
-    if not isinstance(value, str) or len(value.strip()) > limit or (required and not value.strip()):
-        raise ReviewError(400, f"请填写有效的{label}（最多 {limit} 字）。")
-    return value.strip()
 
 
 def new_review():
@@ -115,12 +105,7 @@ def apply(current, form, *, baseline, node, box, model_file, at):
             item["sectionNodeId"] = node(raw["sectionNodeId"])["id"]
         if raw.get("modelFileId") is not None:
             file_id = raw["modelFileId"]
-            if not isinstance(file_id, str) or not re.fullmatch(r"[0-9a-f]{64}", file_id):
-                raise ReviewError(400, "模型附件编号无效。")
-            try:
-                info = model_file(file_id)
-            except ValueError as exc:
-                raise ReviewError(400, str(exc)) from exc
+            info = attachment(file_id, model_file)
             item.update(modelFileId=file_id, modelFileName=info["name"])
         submissions.append(item)
     elif action == "verify":
@@ -138,6 +123,8 @@ def apply(current, form, *, baseline, node, box, model_file, at):
         item["result"] = {"verdict": verdict, "at": at}
         if note:
             item["result"]["note"] = note
+    elif action in handoff_samples.ACTIONS:
+        handoff_samples.update(review, form, node=node, model_file=model_file, at=at)
     else:
         raise ReviewError(400, "无法识别这项改法操作。")
     review["version"] += 1

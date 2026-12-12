@@ -826,10 +826,11 @@ function clearCanvasLink() {
   requestedCompare = null;
 }
 
-window.canvasNodeLink = (projectId, nodeId, markId) => {
+window.canvasNodeLink = (projectId, nodeId, markId, sampleId) => {
   const url = new URL(location.href);
   const params = new URLSearchParams({ project: projectId, node: nodeId });
   if (markId) params.set("mark", markId);
+  if (markId && sampleId) params.set("sample", sampleId);
   url.hash = params.toString();
   return url.href;
 };
@@ -886,7 +887,7 @@ async function openCanvasLocation() {
         for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
       }
       focusNode(nodeId, { keepLink: true });
-      if (markId) return window.openHandoffMark?.(nodeId, markId);
+      if (markId) return window.openHandoffMark?.(nodeId, markId, params.get("sample"));
     });
   }
   if (!online) await refresh();
@@ -1251,11 +1252,11 @@ $("pickRef").addEventListener("click", () => {
 $("create").addEventListener("click", () => createTurn("auto"));
 $("generate").addEventListener("click", () => createTurn("image"));
 $("history").addEventListener("click", () => { renderHistory(); openDialog($("historyDialog")); });
-function openHandoff(nodeId, markId) {
+function openHandoff(nodeId, markId, sampleId) {
   const projectId = state.projectId;
   const node = nodeFor(nodeId);
   if (!node) return;
-  const link = id => window.canvasNodeLink(projectId, nodeId, id);
+  const link = (id, submissionId) => window.canvasNodeLink(projectId, nodeId, id, submissionId);
   function current() {
     if (state.projectId !== projectId || !nodeFor(nodeId)) throw new Error("工程已切换，请在原工程重新打开交接。");
     return nodeFor(nodeId);
@@ -1280,7 +1281,11 @@ function openHandoff(nodeId, markId) {
     }
     return result;
   }
-  window.CanvasHandoff.open({projectId, node, nodes:state.nodes, markId, link, modelLink, getMark,
+  function exportPackage(sampleTarget) {
+    return window.exportCanvasHandoff({project:state.project, projectId, node:current(),
+      nodes:state.nodes, finalId:state.finalId, link, modelLink, sampleTarget});
+  }
+  window.CanvasHandoff.open({projectId, node, nodes:state.nodes, markId, sampleId, link, modelLink, getMark,
     getNodes: () => { current(); return state.nodes; },
     reloadMark: async id => { await refresh(); return getMark(id); },
     uploadReviewImage: async file => {
@@ -1304,8 +1309,8 @@ function openHandoff(nodeId, markId) {
       previousReviewVersion:previousMark?.review?.version || 0}),
     reviewViews: () => window.HandoffReview.open({node:current(), nodes:state.nodes,
       save:(view, frame, previousFrame) => persist("/api/handoff/view", {view, frame, previousFrame})}),
-    exportPackage: () => window.exportCanvasHandoff({project:state.project, projectId, node:current(),
-      nodes:state.nodes, finalId:state.finalId, link, modelLink})
+    exportPackage: () => exportPackage(),
+    exportSample: (markId, submissionId) => exportPackage({markId, submissionId})
   });
 }
 window.openHandoffMark = openHandoff;

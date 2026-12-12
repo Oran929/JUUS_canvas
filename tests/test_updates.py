@@ -35,6 +35,8 @@ CANVAS_FEATURES = {
     "assets/handoff-review.css", "assets/handoff-export.js",
     "assets/handoff-revision.js", "assets/handoff-revision.css",
     "features/handoff_files.py", "features/handoff_revision.py",
+    "features/handoff_samples.py", "features/handoff_validation.py",
+    "assets/handoff-samples.js", "assets/handoff-samples.css",
 }
 BASE_VERSION = "1.1.0"
 PROCESS_ENTRY = """
