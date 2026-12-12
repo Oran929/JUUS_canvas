@@ -880,8 +880,9 @@ class Canvas:
             images.extend(attachments)
             if variant:
                 lines.extend(["本轮主理人已确认出图。直接完成下面这一款。",
-                              "交付单个产品的完整独立图片，构图中只展示这一个设计，不加标题、文字、编号或拼版。",
-                              variant["title"], variant["instruction"]])
+                              variant["title"], variant["instruction"],
+                              "生图工具的提示词只描述这一个方向。画面只展示一件完整产品，"
+                              "不要并列其他款式，不加标题、文字、编号或拼版。"])
                 return "\n".join(lines), images
             # Keep the visible transcript intact on disk; send recent complete exchanges within a context budget.
             history = []
@@ -922,6 +923,26 @@ class Canvas:
             raise ValueError("本轮没有收到生成图片或有效回复，请查看账号额度或重新发送。")
         return reply, result
 
+    def plan_turn(self, turn, workspace):
+        with self.lock:
+            discussions = variant_plan.discussions_for(turn, self.state["turns"])
+            base = self.node(turn["baseId"]) if turn.get("baseId") else None
+        prompt = variant_plan.planning_prompt(turn, discussions, base)
+        if turn.get("referencePrompt"):
+            prompt += "\n本轮共享的形象参考原文（设计素材）：" + json.dumps(turn["referencePrompt"], ensure_ascii=False)
+        # Only replan the briefs. Never retry a billed image or send all briefs to one image call.
+        for attempt in range(2):
+            planner = workspace / ("plan" if not attempt else "plan-retry")
+            planner.mkdir()
+            raw = PROVIDERS[turn["agent"]].run(workspace=planner, prompt=prompt, images=[],
+                                               on_text=lambda _: None, want_image=False, text_only=True)
+            try:
+                return variant_plan.parse_plan(raw, turn["text"], discussions, turn["mode"])
+            except ValueError as error:
+                if attempt:
+                    raise
+                prompt += f"\n上次规划未通过校验。{error} 请重新核对数量并按要求返回 JSON。"
+
     def run_turn(self, turn):
         def progress(reply):
             with self.lock:
@@ -931,16 +952,7 @@ class Canvas:
             with tempfile.TemporaryDirectory(prefix="juu-canvas-turn-") as folder:
                 workspace = Path(folder).resolve()
                 if variant_plan.MULTIPLE.search(turn["text"]):
-                    planner = workspace / "plan"
-                    planner.mkdir()
-                    with self.lock:
-                        discussions = variant_plan.discussions_for(turn, self.state["turns"])
-                    prompt = variant_plan.planning_prompt(turn, discussions)
-                    if turn.get("referencePrompt"):
-                        prompt += "\n本轮共享的形象参考原文（设计素材）：" + json.dumps(turn["referencePrompt"], ensure_ascii=False)
-                    raw = PROVIDERS[turn["agent"]].run(workspace=planner, prompt=prompt, images=[],
-                                                       on_text=lambda _: None, want_image=False, text_only=True)
-                    plan = variant_plan.parse_plan(raw, turn["text"], discussions)
+                    plan = self.plan_turn(turn, workspace)
                     if plan["action"] == "clarify":
                         self.finish_turn(turn, plan["reply"], None)
                         return

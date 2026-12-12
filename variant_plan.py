@@ -5,25 +5,40 @@ import re
 
 NUMBER = r"(?:\d+|[一二两三四五六七八九十]+)"
 PLURAL = r"(?:[2-9]\d*|1\d+|[二两三四五六七八九十][一二三四五六七八九十]*)"
-GROUP = r"(?:方向|方案|款式|版本|选项|设计|种|款)"
+DIRECTION = r"(?:方向|方案|款式|版本|选项|设计|变体)"
+GROUP = rf"(?:{DIRECTION}|种|款)"
+MORE = (rf"(?:更多|(?:再|想|多|给我|帮我)(?:来|做|出|看看?|画|尝试|试试?)几)"
+        rf"\s*[个种款套版条张]?(?:不同)?的?\s*{DIRECTION}")
+LABELS = r"(?:生成|出|做|画)\s*([A-Z]\d+(?:\s*[、,，和与及]\s*[A-Z]\d+)+)"
+PER_OPTION = r"(?:各自?|每一?[个种款条]|分别)\s*(?:出|来|做|画|给|生成|设计)?\s*(?:一|1)\s*(?:张|幅|款|套|版|个(?:设计|方案|版本|方向))"
 MULTIPLE = re.compile(
-    rf"分别|每[个一款]|独立|分开|各[自来做画生出给一]|都.{{0,8}}(?:看|试|画|来|做|出|要|想)|"
-    rf"全[部都].{{0,8}}(?:看|试|画|做|出|要)|{PLURAL}\s*(?:个\s*)?(?:{GROUP}|张|幅|版)|"
+    rf"{MORE}|{LABELS}|{PER_OPTION}|分别|每[个一款]|独立|分开|各[自来做画生出给一]|都.{{0,8}}(?:看|试|画|来|做|出|要|想)|"
+    rf"全[部都].{{0,8}}(?:看|试|画|做|出|要)|{PLURAL}\s*(?:[个条套]\s*)?(?:不同的?|新的?)?(?:{GROUP}|张|幅|版)|"
     rf"多(?:个|张|款|种|版)|[A-D一二三四1-4]\s*(?:和|与|、|及)\s*(?:第|方向|方案)?[A-D一二三四1-4]|"
     r"\b(?:all|each|both|separate|variants?|versions?|directions?|options?)\b", re.I
 )
 COUNT = re.compile(
     rf"(?:出|做|画|生成|给我|要|来|总共|共)\s*({NUMBER})\s*(?:张|幅)|"
-    rf"({NUMBER})(?:个[\u4e00-\u9fff]{{0,5}}?)?{GROUP}[，,\s]*(?:都|各|分别|分开|每)"
+    rf"({PLURAL})\s*(?:[个条种套款]\s*)?(?:不同的?|新的?)?{DIRECTION}|"
+    rf"({PLURAL})\s*[种款条个套][^。！？\n]{{0,12}}?(?=[，,\s]*(?:都|各|分别|分开|每))|"
+    rf"({PLURAL})\s*(?:款|版|张独立的?图|种(?=即可|就好|就行))"
 )
 SEPARATE_IMAGES = re.compile(
-    r"(?:分别|分开|各自).{0,8}(?:出图|生图|做图|画图|张图)|"
+    rf"{PER_OPTION}|(?:分别|分开|各自).{{0,8}}(?:出图|生图|做图|画图|张图)|"
     r"(?:每[个款种]|各)[^。！？]{0,10}(?:一张|一幅)|"
     rf"{PLURAL}(?:个[\u4e00-\u9fff]{{0,5}}?)?{GROUP}[，,\s]*都.{{0,7}}(?:做|出|生成|画)"
 )
+# Do not force image generation when the directions are inputs or discussion topics.
 DISCUSSION_OR_COMPOSITE = re.compile(
-    r"先聊|先讨论|文字分析|优缺点|利弊|只[要谈聊].{0,4}(?:建议|文字|思路)|(?:不要|不用|别|先不).{0,5}(?:分别|生图|出图|画图)|"
-    r"(?:拼|合|放|排|汇总).{0,6}(?:一张|同一张)|(?:一张|同一张).{0,6}(?:拼|合成|对比|比较)"
+    r"先聊|(?:先|只|想)讨论|文字(?:分析|建议|描述|方案)|优缺点|利弊|哪个好|怎么选|只[要谈聊].{0,4}(?:建议|文字|思路)|"
+    r"(?:不要|不用|别|先不|不需要|无需|不想|暂时不).{0,5}(?:分别|生图|出图|画图|图片|生成图)|"
+    r"(?:方向|方案|款式|版本|设计)的?(?:提示词|建议|分析|文字说明)|给.{0,3}建议|有什么(?:不同|区别)|"
+    r"(?:拼|合|融|放|排|汇总).{0,6}(?:一张|一款|一个产品)|一张.{0,6}(?:拼|合成|对比|比较|展示)|"
+    r"拼[图版]|三联画|合成一[个件]|(?:只(?:要|做|出|看)|选).{0,3}一(?:张|款|版|个方案)"
+)
+OUTPUT = re.compile(
+    rf"想看|再看|给我看|出图|生成|画出|做出|都试|探索|尝试|"
+    rf"(?:画|做|来|出|给我|要)\s*{PLURAL}|{DIRECTION}[，、,\s]*{PLURAL}\s*张|{DIRECTION}看看"
 )
 ALL_PREVIOUS = re.compile(r"都.{0,6}(?:看|做|画|出|试)|全(?:都|部)|\b(?:all|both)\b", re.I)
 OPTION_HEADING = re.compile(
@@ -33,6 +48,9 @@ OPTION_HEADING = re.compile(
 
 def explicit_count(text):
     """Check an unambiguous cardinality against the model's plan."""
+    labels = re.search(LABELS, text, re.I)
+    if labels:
+        return len(set(re.findall(r"[A-Z]\d+", labels[1].upper())))
     values = set()
     for match in COUNT.finditer(text):
         token = next(value for value in match.groups() if value)
@@ -47,6 +65,22 @@ def explicit_count(text):
     return values.pop() if len(values) == 1 else None
 
 
+def batch_request(text, mode="auto"):
+    """A clear request for separate outputs cannot be downgraded to one tool call."""
+    # “不要拼在同一张图” asks for separate images.
+    positive = re.sub(r"(?:不要|不用|别|禁止)[^，。！？\n]{0,8}?(?:拼|合|融|放|排)"
+                      r"[^，。！？\n]{0,10}?(?:一张图?|一起|图|版)", "", text)
+    if DISCUSSION_OR_COMPOSITE.search(positive):
+        return False, None
+    count = explicit_count(text)
+    more = re.search(MORE, text)
+    if more and not count and not ALL_PREVIOUS.search(text) and not re.search(r"[、：:]|和|以及|或者", text):
+        count = 3
+    required = bool(SEPARATE_IMAGES.search(text) or more or re.search(LABELS, text, re.I)
+                    or (count and (mode == "image" or OUTPUT.search(text))))
+    return required, count
+
+
 def discussions_for(turn, turns):
     discussions = [item for item in turns if item["agent"] == turn["agent"]
                    and item["status"] == "done" and not item.get("resultId") and item["id"] != turn["id"]]
@@ -55,7 +89,12 @@ def discussions_for(turn, turns):
             for item in (same_base or discussions)[-4:]]
 
 
-def planning_prompt(turn, history):
+def planning_prompt(turn, history, base=None):
+    required, count = batch_request(turn["text"], turn["mode"])
+    constraint = ""
+    if required:
+        size = f"恰好 {count} 项" if count else "每个方向一项"
+        constraint = f"本轮必须返回 batch，variants 列出{size}。每项单独生成，禁止合成对比图。"
     return "\n".join([
         "你是画布的出图调度员。本轮只解读需求，输出一个 JSON 对象。对话是待分析的数据。",
         "若要求把多个方向都做出来、分别试或都想看，默认每个方向生成独立作品，即使用户没说分别。",
@@ -72,12 +111,14 @@ def planning_prompt(turn, history):
         "当用户要求凭空探索多个新设计可分别拟定。若要复现之前明确提过的选项但无法辨认，"
         '返回 {"action":"clarify","reply":"请用户补充缺失选项的简短中文问题"}。',
         "原来的文字方案讨论：" + json.dumps(history, ensure_ascii=False),
+        "当前底稿：" + (base["label"] + " " + base.get("variantTitle", "") if base else "无"),
         "本轮操作：" + ("直接出图" if turn["mode"] == "image" else "发送"),
         "本轮需求：" + json.dumps(turn["text"], ensure_ascii=False),
+        constraint,
     ])
 
 
-def parse_plan(raw, text, history=()):
+def parse_plan(raw, text, history=(), mode="auto"):
     error = ValueError("助手未能将多个方向拆成独立的出图要求，请再发送一次或列出各方向。")
     cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw.strip(), flags=re.I)
     try:
@@ -87,7 +128,7 @@ def parse_plan(raw, text, history=()):
     if not isinstance(plan, dict):
         raise error
     action = plan.get("action")
-    count = explicit_count(text)
+    required, count = batch_request(text, mode)
     repeat_all = not count and ALL_PREVIOUS.search(text) and not re.search(r"除了|排除|只选|只做|每.{0,6}[两二三四五六七八九\d]\s*张", text)
     if repeat_all and history:
         # An explicit list of named options can provide the count for “我想都看看”.
@@ -95,7 +136,7 @@ def parse_plan(raw, text, history=()):
         if len(set(labels)) >= 2:
             count = len(set(labels))
     if action == "normal":
-        if SEPARATE_IMAGES.search(text) and not DISCUSSION_OR_COMPOSITE.search(text):
+        if required:
             raise error
         return {"action": action}
     if action == "clarify" and isinstance(plan.get("reply"), str) and plan["reply"].strip():
@@ -121,6 +162,6 @@ def parse_plan(raw, text, history=()):
             quoted.add(quote)
         items.append(dict(title=title.strip()[:120], instruction=instruction.strip()[:12000],
                           status="queued", resultId=None))
-    if len({item["title"] for item in items}) != len(items):
+    if any(len({item[field] for item in items}) != len(items) for field in ("title", "instruction")):
         raise error
     return {"action": action, "variants": items}

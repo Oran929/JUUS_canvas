@@ -75,12 +75,11 @@
 
   // Siblings in a single turn stay in the requested order as individual images finish.
   function layout(state) {
-    const roots = [];
-    const items = new Map(state.nodes.map(node => [node.id, { id: node.id, parent: node.parentId, node, children: [] }]));
+    const items = new Map(state.nodes.map(node => [node.id, { id: node.id, parent: node.parentId, node }]));
     for (const task of state.tasks) {
       if (task.status !== 'pending') continue;
       const id = 'pending:' + task.id;
-      items.set(id, { id, parent: task.baseId, task, children: [] });
+      items.set(id, { id, parent: task.baseId, task });
     }
     for (const turn of state.turns || []) {
       const directions = directionsFor(turn);
@@ -96,7 +95,7 @@
           const id = 'pending:' + turn.id + (directions.length > 1 ? ':' + index : '');
           const task = { id: turn.id, agent: turn.agent, instruction: title || turn.text,
             progress: direction.status, error: direction.error, fromChat: true };
-          item = { id, parent: turn.baseId, task, children: [] };
+          item = { id, parent: turn.baseId, task };
           items.set(id, item);
         }
         item.group = group;
@@ -104,41 +103,68 @@
         group.push(item);
       });
     }
+    // Keep existing cards ahead of later branches, even when the later base is
+    // farther left. Keep a dragged card's original column in its sibling row.
+    const ordered = [];
     const placed = new Set();
+    const step = CARD.width + CARD.gapX;
+    const nextOffset = new Map();
     for (const first of items.values()) {
       const group = first.group || [first];
       if (placed.has(group)) continue;
       placed.add(group);
       for (const item of group) {
         const parent = items.get(item.parent);
-        if (parent) parent.children.push(item);
-        else roots.push(item);
+        item.offsetX = nextOffset.get(parent) || 0;
+        nextOffset.set(parent, item.offsetX + step);
+        ordered.push(item);
       }
     }
-    function measure(item) {
-      const childrenWidth = item.children.reduce((total, child, i) => total + (i ? CARD.gapX : 0) + measure(child), 0);
-      item.span = Math.max(CARD.width, childrenWidth);
-      return item.span;
+
+    // Manual positions take precedence. Keep occupied rectangles sorted so a
+    // single pass can find the first free slot to the right of a base.
+    const occupied = [];
+    function reserve(item) {
+      const index = occupied.findIndex(other => other.x > item.x);
+      if (index === -1) occupied.push(item);
+      else occupied.splice(index, 0, item);
     }
-    const ordered = [];
-    function place(item, left, y) {
-      ordered.push(item);
-      item.x = item.node?.boardPosition?.x ?? left + (item.span - CARD.width) / 2;
-      item.y = item.node?.boardPosition?.y ?? y;
+    for (const item of ordered) {
       item.height = item.node ? CARD.height : CARD.taskHeight;
       if (item.node?.generationPrompt) item.height += CARD.promptGap + CARD.promptHeight;
-      let next = left;
-      for (const child of item.children) {
-        place(child, next, y + item.height + CARD.gapY);
-        next += child.span + CARD.gapX;
+      // Pending cards need room for both the result and its prompt on arrival.
+      item.reservedHeight = item.node ? item.height : CARD.height + CARD.promptGap + CARD.promptHeight;
+      if (item.node?.boardPosition) {
+        item.x = item.node.boardPosition.x;
+        item.y = item.node.boardPosition.y;
+        reserve(item);
       }
     }
-    let cursor = 0;
-    for (const root of roots) {
-      measure(root);
-      place(root, cursor, 0);
-      cursor += root.span + CARD.gapX;
+    function place(item) {
+      if (item.x != null) return;
+      const parent = items.get(item.parent);
+      if (parent) place(parent);
+      // Keep a new batch together so comparing it never includes an unrelated
+      // branch in the middle. Individual manual placements override this.
+      const row = parent && item.group?.every(s => s.parent === item.parent && !s.node?.boardPosition)
+        ? item.group : [item];
+      let x = (parent?.x ?? 0) + item.offsetX;
+      const y = parent ? parent.y + parent.height + CARD.gapY : 0;
+      const height = Math.max(...row.map(s => s.reservedHeight));
+      for (const other of occupied) {
+        if (other.x >= x + step * row.length) break;
+        if (other.x + step <= x || other.y + other.reservedHeight + CARD.gapY <= y ||
+            y + height + CARD.gapY <= other.y) continue;
+        x = other.x + step;
+      }
+      for (const sibling of row) {
+        sibling.x = x;
+        sibling.y = y;
+        reserve(sibling);
+        x += step;
+      }
     }
+    for (const item of ordered) place(item);
     return { items, ordered };
   }
 
@@ -150,6 +176,7 @@
   }
 
   class StudioBoard {
+    static layout(state) { return layout(state); }
     static directionsFor(turn) { return directionsFor(turn); }
     static referencesFor(record) { return referencesFor(record); }
     static sketchOverlay(image, strokes) { return sketchOverlay(image, strokes); }
@@ -225,7 +252,7 @@
     }
 
     render() {
-      this.plan = layout(this.state);
+      this.plan = StudioBoard.layout(this.state);
       // A new result may arrive while another image is still under the pointer.
       const dragged = this.gesture?.type === 'move' && this.plan.items.get(this.gesture.nodeId);
       if (dragged) Object.assign(dragged, this.gesture.position);

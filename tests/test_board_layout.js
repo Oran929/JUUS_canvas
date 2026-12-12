@@ -1,0 +1,73 @@
+const assert = require("node:assert/strict");
+const test = require("node:test");
+
+global.window = {};
+require("../board.js");
+const { layout } = window.StudioBoard;
+
+const image = (id, parentId = null, boardPosition) => ({ id, parentId, boardPosition, generationPrompt: id });
+const at = (plan, id) => {
+  const { x, y } = plan.items.get(id);
+  return { x, y };
+};
+
+test("a legacy single result clears the dragged base and its prompt after reopening", () => {
+  const position = { x: 12, y: 610 };
+  const state = {
+    nodes: [image("A", null, position), image("B"), image("C"), image("D"), image("A1", "A")],
+    turns: [{ id: "roots", resultIds: ["A", "B", "C", "D"] }, { id: "edit", baseId: "A", resultId: "A1" }],
+    tasks: []
+  };
+  const plan = layout(JSON.parse(JSON.stringify(state)));
+  assert.deepEqual(at(plan, "A"), position);
+  assert.deepEqual(at(plan, "B"), { x: 340, y: 0 });
+  assert.deepEqual(at(plan, "A1"), { x: 12, y: 1216 });
+  assert.equal(plan.items.get("A1").parent, "A");
+});
+
+test("three alternatives replace only their own placeholders and leave existing branches in place", () => {
+  const state = { nodes: [image("A"), image("B"), image("B1", "B")], tasks: [], turns: [] };
+  const original = layout(state);
+  const variants = ["A1", "A2", "A3"].map(title => ({ title, status: "queued" }));
+  state.turns.push({ id: "edit", baseId: "A", mode: "image", status: "running", variants });
+  const pending = layout(state);
+  const slots = variants.map((_, i) => at(pending, "pending:edit:" + i));
+  assert.ok(slots[0].y > original.items.get("A").height);
+  assert.ok(slots.every(slot => slot.y === slots[0].y && Math.abs(slot.x - at(original, "B1").x) >= 286));
+  assert.equal(slots[1].x - slots[0].x, 340);
+  assert.equal(slots[2].x - slots[1].x, 340);
+
+  // Direction order must come from the request, even if results arrive out of order.
+  for (const index of [1, 0, 2]) {
+    const resultId = variants[index].title;
+    state.nodes.push(image(resultId, "A"));
+    Object.assign(variants[index], { resultId, status: "done" });
+    const plan = layout(JSON.parse(JSON.stringify(state)));
+    assert.equal(plan.items.size, 6);
+    for (const id of ["A", "B", "B1"]) assert.deepEqual(at(plan, id), at(original, id));
+    variants.forEach(({ resultId }, i) => {
+      const id = resultId || "pending:edit:" + i;
+      assert.deepEqual(at(plan, id), slots[i]);
+      assert.equal(plan.items.get(id).parent, "A");
+    });
+  }
+});
+
+test("nested results avoid a manually placed card and keep the selected version's coordinates", () => {
+  const position = { x: -122.5, y: 48 };
+  const obstacle = { x: -120, y: 900 };
+  const state = {
+    nodes: [image("A"), image("A1", "A", position), image("B", null, obstacle)],
+    tasks: [{ id: "task", status: "pending", baseId: "A1" }]
+  };
+  const pending = layout(state);
+  const slot = at(pending, "pending:task");
+  assert.ok(slot.x >= obstacle.x + 286);
+  assert.ok(slot.y > position.y + pending.items.get("A1").height);
+  state.tasks[0].status = "completed";
+  state.nodes.push(image("A2", "A1"));
+  const result = layout(state);
+  assert.deepEqual(at(result, "A1"), position);
+  assert.deepEqual(at(result, "B"), obstacle);
+  assert.deepEqual(at(result, "A2"), slot);
+});
