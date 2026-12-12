@@ -25,16 +25,42 @@ COUNT = re.compile(
 )
 SEPARATE_IMAGES = re.compile(
     rf"{PER_OPTION}|(?:分别|分开|各自).{{0,8}}(?:出图|生图|做图|画图|张图)|"
-    r"(?:每[个款种]|各)[^。！？]{0,10}(?:一张|一幅)|"
+    rf"(?:每(?:[个款种]|{DIRECTION})|各)[^。！？]{{0,10}}(?:一张|一幅)|"
     rf"{PLURAL}(?:个[\u4e00-\u9fff]{{0,5}}?)?{GROUP}[，,\s]*都.{{0,7}}(?:做|出|生成|画)"
 )
-# Do not force image generation when the directions are inputs or discussion topics.
+# "分别出图" is affirmative. "不要画背景" excludes a detail, not the image.
+NEGATION = r"(?:不要|不用|(?<!分)别|不需要|无需|不想|禁止)"
+TEXT_ONLY = re.compile(
+    rf"(?:(?:{NEGATION}|不)(?:再|直接|马上|给我|帮我)?"
+    r"(?:出图|生图|画图?|绘图|生成(?:(?:任何)?(?:图片?|图像))?|图片|图像)|"
+    r"(?:只(?:用|要|给|发)|纯)文字(?:说明|回复|描述|建议|方案)?|"
+    r"(?:等|待)[^，。！？；,;\n]{0,12}(?:确认|确定|选好|定稿)(?:后|了)?再(?:出图|生图|画图?))"
+    r"(?:了|吧|就好|就行|即可)?(?=[，。！？；、：,.!?;:\n]|$)"
+)
+NEGATED_COMPOSITE = re.compile(
+    rf"(?:{NEGATION}[^，。！？,;\n]{{0,8}}?|不)(?:拼|合|融|放|排|做成|画成|生成)"
+    r"[^，。！？,;\n]{0,10}?(?:[一1]张图?|一起|图|版)"
+)
+COMPOSITE = re.compile(
+    r"(?:拼接?|合并?|融合?|放|排|汇总)(?:在|成|到|为)\s*同?(?:一|1)(?:张|款|个产品)|"
+    r"一张[^，。！？,;\n]{0,4}(?:拼图|拼版|合成图|对比图)|三联画"
+)
+ONE_OUTPUT = re.compile(
+    r"(?:生成|出|做成?|画|给我|要|来|只看|只选|总共|一共|输出|绘制)\s*(?:一|1)\s*"
+    r"(?:张|幅|款|版|个(?:设计|方案|产品|版本))"
+)
+PER_OUTPUT_OR_NEGATED = re.compile(
+    rf"(?:每一?(?:[个种款条套张]|{DIRECTION})[^，。！？；,;\n]{{0,6}}|各自?|都|分别|分开)"
+    r"[，,\s]*(?:只|单独|独立|给我|帮我)?\s*$|"
+    rf"(?:{NEGATION}|不)(?:只|再)?\s*$"
+)
+# Less explicit discussion or composition cues leave the choice to the planner.
 DISCUSSION_OR_COMPOSITE = re.compile(
     r"先聊|(?:先|只|想)讨论|文字(?:分析|建议|描述|方案)|优缺点|利弊|哪个好|怎么选|只[要谈聊].{0,4}(?:建议|文字|思路)|"
-    r"(?:不要|不用|别|先不|不需要|无需|不想|暂时不).{0,5}(?:分别|生图|出图|画图|图片|生成图)|"
+    r"(?:不要|不用|别|先不|不需要|无需|不想|暂时不).{0,5}分别|"
     r"(?:方向|方案|款式|版本|设计)的?(?:提示词|建议|分析|文字说明)|给.{0,3}建议|有什么(?:不同|区别)|"
-    r"(?:拼|合|融|放|排|汇总).{0,6}(?:一张|一款|一个产品)|一张.{0,6}(?:拼|合成|对比|比较|展示)|"
-    r"拼[图版]|三联画|合成一[个件]|(?:只(?:要|做|出|看)|选).{0,3}一(?:张|款|版|个方案)"
+    r"(?:拼|合|融|放|排|汇总).{0,6}(?:一张|一款|一个产品)|一张.{0,6}(?:拼|合成|对比|比较)|"
+    r"拼[图版]|三联画|合成一[个件]"
 )
 OUTPUT = re.compile(
     rf"想看|再看|给我看|出图|生成|画出|做出|都试|探索|尝试|"
@@ -65,12 +91,27 @@ def explicit_count(text):
     return values.pop() if len(values) == 1 else None
 
 
+def text_only_request(text):
+    return bool(TEXT_ONLY.search(re.sub(r"[ \t]+", "", text)))
+
+
+def single_output_request(text):
+    """One final image, as distinct from one image per direction."""
+    positive = NEGATED_COMPOSITE.sub("", text)
+    if COMPOSITE.search(positive):
+        return True
+    for match in ONE_OUTPUT.finditer(positive):
+        preceding = positive[max(0, match.start() - 12):match.start()]
+        if not PER_OUTPUT_OR_NEGATED.search(preceding):
+            return True
+    return False
+
+
 def batch_request(text, mode="auto"):
     """A clear request for separate outputs cannot be downgraded to one tool call."""
     # “不要拼在同一张图” asks for separate images.
-    positive = re.sub(r"(?:不要|不用|别|禁止)[^，。！？\n]{0,8}?(?:拼|合|融|放|排)"
-                      r"[^，。！？\n]{0,10}?(?:一张图?|一起|图|版)", "", text)
-    if DISCUSSION_OR_COMPOSITE.search(positive):
+    if (text_only_request(text) or single_output_request(text)
+            or DISCUSSION_OR_COMPOSITE.search(NEGATED_COMPOSITE.sub("", text))):
         return False, None
     count = explicit_count(text)
     more = re.search(MORE, text)
@@ -90,6 +131,8 @@ def discussions_for(turn, turns):
 
 
 def planning_prompt(turn, history, base=None):
+    if text_only_request(turn["text"]) or single_output_request(turn["text"]):
+        return '本轮明确要求只用文字或只出一张图。只返回 {"action":"normal"}。'
     required, count = batch_request(turn["text"], turn["mode"])
     constraint = ""
     if required:
@@ -128,6 +171,8 @@ def parse_plan(raw, text, history=(), mode="auto"):
     if not isinstance(plan, dict):
         raise error
     action = plan.get("action")
+    if action == "batch" and (text_only_request(text) or single_output_request(text)):
+        raise ValueError("本轮只需文字回复或单张图片，不能拆成多张。")
     required, count = batch_request(text, mode)
     repeat_all = not count and ALL_PREVIOUS.search(text) and not re.search(r"除了|排除|只选|只做|每.{0,6}[两二三四五六七八九\d]\s*张", text)
     if repeat_all and history:

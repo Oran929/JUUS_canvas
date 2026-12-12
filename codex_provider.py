@@ -92,7 +92,7 @@ def available():
     return status()["available"]
 
 
-def _arguments(binary, workdir, images, text_only=False):
+def _arguments(binary, workdir, images, text_only=False, planning=False):
     args = [binary, "--no-daemon", "-a", "never", "exec", "--ignore-user-config", "--ignore-rules",
             "--skip-git-repo-check", "--sandbox", "read-only", "--json", "-C", str(workdir)]
     # Only a turn that can generate images needs a rollout containing the raw tool call.
@@ -100,7 +100,10 @@ def _arguments(binary, workdir, images, text_only=False):
         args.append("--ephemeral")
     for feature in DISABLED:
         args.extend(["--disable", feature])
-    guidance = "按本轮任务整理设计要求，只返回约定的 JSON 对象。" if text_only else GUIDANCE
+    guidance = GUIDANCE
+    if text_only:
+        guidance = ("按本轮任务整理设计要求，只返回约定的 JSON 对象。" if planning else
+                    "你是 Juu Studio 产品设计画布的助手。结合本轮附件和对话，用中文回答设计问题，只回复文字。")
     for option in ('forced_login_method="chatgpt"', 'model_provider="openai"', 'web_search="disabled"',
                    'features.skip_host_skill_discovery=true', 'model_reasoning_effort="low"',
                    'project_doc_max_bytes=0', 'hide_agent_reasoning=true',
@@ -299,7 +302,7 @@ def _copy_generation(workdir, home, thread_id, started):
     return True
 
 
-def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
+def run(*, workspace, prompt, images, on_text, want_image, text_only=False, planning=False):
     try:
         workdir = Path(workspace).resolve(strict=True)
     except OSError:
@@ -310,7 +313,7 @@ def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
         raise RuntimeError("工作目录已有结果，请为本轮使用独立目录。")
     binary = _binary()
     _check_login(binary)
-    args = _arguments(binary, workdir, images, text_only)
+    args = _arguments(binary, workdir, images, text_only, planning)
     request = prompt
     if images and not text_only:
         attachments = "\n".join(str((workdir / item).resolve()) for item in images)

@@ -59,6 +59,18 @@ tools: []
 Follow the supplied routing instructions. Return only the requested JSON object.
 """
 
+DISCUSSION_PERSONA = """---
+name: studio-canvas
+description: Discuss product designs using the supplied references.
+mainAgent: true
+subagent: false
+tools:
+  - read_file
+---
+Discuss the supplied design and attachments in Chinese. Reply in text only.
+"""
+
+
 def available():
     return find_client("agy", BINARY) is not None
 
@@ -193,7 +205,7 @@ def image_tool_inputs(files, workspace):
     return "\n".join(notes)
 
 
-def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
+def run(*, workspace, prompt, images, on_text, want_image, text_only=False, planning=False):
     workspace = Path(workspace).resolve()
     binary = find_client("agy", BINARY)
     if not binary:
@@ -203,13 +215,18 @@ def run(*, workspace, prompt, images, on_text, want_image, text_only=False):
         raise ValueError("Antigravity 仅接收本轮工作区里的素材。")
     persona = workspace / ".agents/agents/studio-canvas.md"
     persona.parent.mkdir(parents=True, exist_ok=True)
-    persona.write_text(PLAN_PERSONA if text_only else PERSONA, encoding="utf-8")
+    role = PERSONA
+    if text_only:
+        role = PLAN_PERSONA if planning else DISCUSSION_PERSONA
+    persona.write_text(role, encoding="utf-8")
 
     image_note = ("本轮明确要求出图，现在调用内置 generate_image 生成一张。" if want_image else
                   "按本轮用户原意：讨论时只回复文字，明确要求生成或改图时调用内置 generate_image。")
     attachments = "\n".join(str(item) for item in files)
     message = prompt
-    if not text_only:
+    if text_only and files and not planning:
+        message = f"本轮可查阅的素材：\n{attachments}\n\n{prompt}"
+    elif not text_only:
         tool_inputs = image_tool_inputs(files, workspace) if files else ""
         message = f"本轮可查阅的素材：\n{attachments}\n\n{prompt}\n\n{tool_inputs}\n{image_note}"
     settings = SETTINGS

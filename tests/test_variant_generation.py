@@ -22,7 +22,7 @@ NORMAL = {"action": "normal"}
 
 
 class VariantGenerationTests(unittest.TestCase):
-    def run_request(self, plans, fail_at=None):
+    def run_request(self, plans, fail_at=None, *, text=REQUEST, mode="auto"):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -30,14 +30,21 @@ class VariantGenerationTests(unittest.TestCase):
         base = canvas.add_upload(png(10), "image/png")
         position = {"x": 12, "y": 610}
         canvas.set_node_position({"projectId": canvas.project_id, "nodeId": base["id"], "position": position})
-        request = {"id": str(uuid.uuid4()), "agent": "Antigravity", "mode": "auto",
-                   "baseId": base["id"], "text": REQUEST}
+        request = {"id": str(uuid.uuid4()), "agent": "Antigravity", "mode": mode,
+                   "baseId": base["id"], "text": text}
         self.generations = []
         replies = iter(plans)
 
         def run(*, workspace, prompt, images, want_image, text_only=False, **kwargs):
-            if text_only:
+            if kwargs.get("planning"):
+                self.assertTrue(text_only)
+                self.assertFalse(want_image)
                 return json.dumps(next(replies), ensure_ascii=False)
+            if text_only:
+                self.assertFalse(want_image)
+                self.assertNotIn("直接出图", prompt)
+                self.assertEqual([p.read_bytes() for p in images], [png(10)])
+                return "先比较三个方案。"
             self.generations.append((prompt, [p.read_bytes() for p in images], want_image))
             index = len(self.generations)
             if index == fail_at:
@@ -51,7 +58,8 @@ class VariantGenerationTests(unittest.TestCase):
         provider.run.side_effect = run
         with patch.dict(server.PROVIDERS, {"Antigravity": provider}), patch.object(server.threading.Thread, "start"):
             canvas.run_turn(canvas.chat(request))
-        self.assertEqual(provider.run.call_count - len(self.generations), len(plans))
+        self.assertEqual(sum(bool(call.kwargs.get("planning")) for call in provider.run.call_args_list), len(plans))
+        self.call_count = provider.run.call_count
         self.reopened = server.Canvas(root, use_lock=False)
         nodes = self.reopened.state["nodes"]
         self.assertEqual(nodes[0], dict(base, boardPosition=position))
@@ -92,3 +100,22 @@ class VariantGenerationTests(unittest.TestCase):
         self.assertEqual(turn["resultIds"], [node["id"] for node in self.children])
         self.assertEqual([self.reopened.image_path(key).read_bytes() for key in turn["resultIds"]],
                          [png(1), png(3)])
+
+    def test_discussion_keeps_base_and_disables_images_even_in_direct_mode(self):
+        for mode in ("auto", "image"):
+            with self.subTest(mode=mode):
+                turn = self.run_request([], text="给我三个方案，先不要画", mode=mode)
+                self.assertEqual(turn["status"], "done", turn.get("error"))
+                self.assertEqual(turn["reply"], "先比较三个方案。")
+                self.assertEqual(self.call_count, 1)
+                self.assertFalse(self.children)
+                self.assertFalse(self.generations)
+
+    def test_one_output_for_three_inputs_bypasses_batch_planning(self):
+        for mode in ("auto", "image"):
+            with self.subTest(mode=mode):
+                turn = self.run_request([], text="参考三个方案，生成一张图", mode=mode)
+                self.assertEqual(turn["status"], "done", turn.get("error"))
+                self.assertEqual(self.call_count, 1)
+                self.assertEqual(len(self.generations), 1)
+                self.assertEqual([n["label"] for n in self.children], ["A1"])

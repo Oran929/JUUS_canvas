@@ -16,6 +16,43 @@ def write_lines(path, records):
 
 
 class ProviderPromptTests(unittest.TestCase):
+    def test_codex_text_reply_disables_generation_but_keeps_image_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            base = root / "base.png"
+            base.write_bytes(b"source")
+            for planning in (False, True):
+                args = codex_provider._arguments("codex", root, [] if planning else [base],
+                                                 text_only=True, planning=planning)
+                self.assertEqual(args[args.index("image_generation") - 1], "--disable")
+                self.assertEqual(str(base) in args, not planning)
+                self.assertEqual("JSON" in " ".join(args), planning)
+
+    def test_agy_discussion_allows_reading_the_base_without_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            base = root / "base.png"
+            base.write_bytes(b"source")
+            def check(argv, workspace, stream, on_text, want_image):
+                settings = json.loads(argv[argv.index("--settings") + 1])
+                self.assertIn("generate_image(*)", settings["permissions"]["deny"])
+                self.assertFalse(want_image)
+                role = (workspace / ".agents/agents/studio-canvas.md").read_text(encoding="utf-8")
+                self.assertIn("read_file", role)
+                self.assertNotIn("generate_image", role)
+                self.assertNotIn("JSON", role)
+                if "-p" in argv:
+                    message = argv[argv.index("-p") + 1]
+                else:
+                    message = json.loads(stream.read())["message"]["content"]
+                self.assertIn(str(base), message)
+                self.assertIn("先不要画", message)
+                return "先比较三个方案。"
+            with patch.object(agy_provider, "find_client", return_value="agy"), \
+                    patch.object(agy_provider, "_run_client", side_effect=check):
+                agy_provider.run(workspace=root, prompt="先不要画", images=[base],
+                                 on_text=lambda _: None, want_image=False, text_only=True)
+
     def test_codex_matches_the_returned_file_to_its_literal_tool_call(self):
         with tempfile.TemporaryDirectory() as directory:
             rollout = Path(directory) / "rollout.jsonl"

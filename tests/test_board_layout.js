@@ -71,3 +71,45 @@ test("nested results avoid a manually placed card and keep the selected version'
   assert.deepEqual(at(result, "B"), obstacle);
   assert.deepEqual(at(result, "A2"), slot);
 });
+
+test("moving one result preserves the other slots in a batch shifted by a neighboring branch", () => {
+  const ids = ["A1", "A2", "A3"];
+  const state = {
+    nodes: [image("A"), image("B"), image("B1", "B"), ...ids.map(id => image(id, "A"))],
+    tasks: [], turns: [{ id: "edit", baseId: "A", resultIds: ids }]
+  };
+  const before = layout(state);
+  assert.equal(at(before, "A1").x, 680);
+  for (const id of ids) {
+    const moved = JSON.parse(JSON.stringify(state));
+    const position = { x: 2250, y: 620 };
+    moved.nodes.find(n => n.id === id).boardPosition = position;
+    const after = layout(moved);
+    for (const node of state.nodes) {
+      assert.deepEqual(at(after, node.id), node.id === id ? position : at(before, node.id));
+    }
+  }
+
+  // If dropped on a sibling, only that sibling has to find a new slot.
+  state.nodes.find(n => n.id === "A3").boardPosition = at(before, "A1");
+  const collision = layout(state);
+  assert.deepEqual(at(collision, "A3"), at(before, "A1"));
+  assert.deepEqual(at(collision, "A2"), at(before, "A2"));
+  assert.deepEqual(at(collision, "A1"), at(before, "A3"));
+});
+
+test("concurrent agents keep request order when the later turn finishes first", () => {
+  const turns = ["Codex", "Antigravity"].map(agent =>
+    ({ id: agent, agent, baseId: "A", mode: "image", status: "running" }));
+  const state = { nodes: [image("A"), image("legacy", "A")], tasks: [], turns };
+  const before = layout(state);
+  const slots = turns.map(turn => at(before, "pending:" + turn.id));
+  for (const i of [1, 0]) {
+    const resultId = "result-" + i;
+    state.nodes.push(image(resultId, "A"));
+    Object.assign(turns[i], { resultId, status: "done" });
+    const after = layout(JSON.parse(JSON.stringify(state)));
+    assert.deepEqual(at(after, "legacy"), at(before, "legacy"));
+    turns.forEach((turn, j) => assert.deepEqual(at(after, turn.resultId || "pending:" + turn.id), slots[j]));
+  }
+});

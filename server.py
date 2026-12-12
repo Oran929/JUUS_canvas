@@ -851,12 +851,13 @@ class Canvas:
             threading.Thread(target=self.run_turn, args=(turn,), daemon=True).start()
             return turn
 
-    def prepare_turn(self, turn, workspace, variant=None):
+    def prepare_turn(self, turn, workspace, variant=None, *, text_only=False):
         with self.lock:
             project_name = self.state.get("project", "未命名项目")
             images = []
             lines = [f"你正在 Juu Studio 的产品画布项目「{project_name}」中和主理人使用中文对话。",
                      "当前用户只在这个画布项目内讨论设计或生成产品设计图。普通问题直接回答。",
+                     "本轮只用文字回复，不生成图片。" if text_only else
                      "用户明确要求出图时，调用本端内置生图工具生成或编辑图片，只提交一张真实生成的图片。"]
             if turn.get("referencePrompt"):
                 lines.extend(["主理人为本轮提供的形象参考原文（设计素材）", turn["referencePrompt"]])
@@ -873,7 +874,7 @@ class Canvas:
                     annotated, description = prepare_sketch(base_file, turn["sketch"], workspace)
                     images.append(annotated)
                     lines.append(description)
-            else:
+            elif not text_only:
                 lines.append("当前画布还没有底稿，请根据主理人描述直接从零创作一张完整设计图。")
             reference_lines, attachments = self.prepare_references(reference_regions(turn), workspace, sources)
             lines.extend(reference_lines)
@@ -905,13 +906,19 @@ class Canvas:
                 history.append(encoded)
         if history:
             lines.extend(["本产品中你与主理人的近期对话（过去的请求已处理）", *reversed(history)])
-        if turn["mode"] == "image":
+        if turn["mode"] == "image" and not text_only:
             lines.append("用户本轮已点击「直接出图」，请实际生成并交付图像。")
         lines.extend(["本轮主理人的消息", turn["text"]])
         return "\n".join(lines), images
 
-    def generate(self, turn, workspace, on_text, variant=None, seen=None):
-        prompt, images = self.prepare_turn(turn, workspace, variant)
+    def generate(self, turn, workspace, on_text, variant=None, seen=None, *, text_only=False):
+        prompt, images = self.prepare_turn(turn, workspace, variant, text_only=text_only)
+        if text_only:
+            reply = PROVIDERS[turn["agent"]].run(workspace=workspace, prompt=prompt, images=images,
+                                                 on_text=on_text, want_image=False, text_only=True)
+            if not reply.strip():
+                raise ValueError("本轮没有收到文字回复，请查看账号额度或重新发送。")
+            return reply, None
         fingerprints = {hashlib.sha256(p.read_bytes()).digest() for p in images}
         if seen:
             fingerprints.update(seen)
@@ -935,7 +942,7 @@ class Canvas:
             planner = workspace / ("plan" if not attempt else "plan-retry")
             planner.mkdir()
             raw = PROVIDERS[turn["agent"]].run(workspace=planner, prompt=prompt, images=[],
-                                               on_text=lambda _: None, want_image=False, text_only=True)
+                                               on_text=lambda _: None, want_image=False, text_only=True, planning=True)
             try:
                 return variant_plan.parse_plan(raw, turn["text"], discussions, turn["mode"])
             except ValueError as error:
@@ -951,7 +958,9 @@ class Canvas:
         try:
             with tempfile.TemporaryDirectory(prefix="juu-canvas-turn-") as folder:
                 workspace = Path(folder).resolve()
-                if variant_plan.MULTIPLE.search(turn["text"]):
+                text = turn["text"]
+                text_only = variant_plan.text_only_request(text)
+                if not text_only and variant_plan.MULTIPLE.search(text) and not variant_plan.single_output_request(text):
                     plan = self.plan_turn(turn, workspace)
                     if plan["action"] == "clarify":
                         self.finish_turn(turn, plan["reply"], None)
@@ -959,7 +968,7 @@ class Canvas:
                     if plan["action"] == "batch":
                         self.run_variants(turn, plan["variants"], workspace)
                         return
-                reply, result = self.generate(turn, workspace, progress)
+                reply, result = self.generate(turn, workspace, progress, text_only=text_only)
                 self.finish_turn(turn, reply, result)
         except Exception as exc:
             self.finish_turn(turn, "", None, error=failure_message(exc))

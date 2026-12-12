@@ -81,6 +81,7 @@
       const id = 'pending:' + task.id;
       items.set(id, { id, parent: task.baseId, task });
     }
+    const turnGroups = [];
     for (const turn of state.turns || []) {
       const directions = directionsFor(turn);
       if (!directions.length && turn.status === 'running' && turn.mode === 'image') {
@@ -102,24 +103,21 @@
         item.title = title;
         group.push(item);
       });
+      if (group.length) turnGroups.push(group);
     }
-    // Keep existing cards ahead of later branches, even when the later base is
-    // farther left. Keep a dragged card's original column in its sibling row.
+    // Nodes arrive in completion order. Fill each turn's place in the list in
+    // request order, leaving uploads and legacy items in their original order.
     const ordered = [];
-    const placed = new Set();
-    const step = CARD.width + CARD.gapX;
-    const nextOffset = new Map();
-    for (const first of items.values()) {
-      const group = first.group || [first];
-      if (placed.has(group)) continue;
-      placed.add(group);
-      for (const item of group) {
-        const parent = items.get(item.parent);
-        item.offsetX = nextOffset.get(parent) || 0;
-        nextOffset.set(parent, item.offsetX + step);
-        ordered.push(item);
+    const seenGroups = new Set();
+    for (const item of items.values()) {
+      if (!item.group) ordered.push(item);
+      else if (!seenGroups.has(item.group)) {
+        ordered.push(...turnGroups[seenGroups.size]);
+        seenGroups.add(item.group);
       }
     }
+    const step = CARD.width + CARD.gapX;
+    const nextOffset = new Map();
 
     // Manual positions take precedence. Keep occupied rectangles sorted so a
     // single pass can find the first free slot to the right of a base.
@@ -130,6 +128,9 @@
       else occupied.splice(index, 0, item);
     }
     for (const item of ordered) {
+      const parent = items.get(item.parent);
+      item.offsetX = nextOffset.get(parent) || 0;
+      nextOffset.set(parent, item.offsetX + step);
       item.height = item.node ? CARD.height : CARD.taskHeight;
       if (item.node?.generationPrompt) item.height += CARD.promptGap + CARD.promptHeight;
       // Pending cards need room for both the result and its prompt on arrival.
@@ -140,28 +141,41 @@
         reserve(item);
       }
     }
-    function place(item) {
-      if (item.x != null) return;
-      const parent = items.get(item.parent);
-      if (parent) place(parent);
-      // Keep a new batch together so comparing it never includes an unrelated
-      // branch in the middle. Individual manual placements override this.
-      const row = parent && item.group?.every(s => s.parent === item.parent && !s.node?.boardPosition)
-        ? item.group : [item];
-      let x = (parent?.x ?? 0) + item.offsetX;
-      const y = parent ? parent.y + parent.height + CARD.gapY : 0;
-      const height = Math.max(...row.map(s => s.reservedHeight));
+    function freeX(x, y, height, row) {
+      const width = step * (row?.length ?? 1);
       for (const other of occupied) {
-        if (other.x >= x + step * row.length) break;
+        if (other.x >= x + width) break;
+        if (row && other.group === row) continue;
         if (other.x + step <= x || other.y + other.reservedHeight + CARD.gapY <= y ||
             y + height + CARD.gapY <= other.y) continue;
         x = other.x + step;
       }
-      for (const sibling of row) {
-        sibling.x = x;
+      return x;
+    }
+    function place(item) {
+      if (item.x != null) return;
+      const parent = items.get(item.parent);
+      if (parent) place(parent);
+      // Reconstruct the original row including the slots of dragged siblings.
+      // Only relocate a card if a manual position actually covers its slot.
+      const row = parent && item.group?.every(s => s.parent === item.parent) ? item.group : [item];
+      const y = parent ? parent.y + parent.height + CARD.gapY : 0;
+      const height = Math.max(...row.map(s => s.reservedHeight));
+      const start = freeX((parent?.x ?? 0) + row[0].offsetX, y, height, row);
+      const manual = row.filter(s => s.node?.boardPosition);
+      const displaced = [];
+      for (const [index, sibling] of row.entries()) {
+        if (sibling.node?.boardPosition) continue;
+        sibling.x = start + index * step;
         sibling.y = y;
+        if (manual.some(other => Math.abs(other.x - sibling.x) < CARD.width &&
+            other.y < y + sibling.reservedHeight && y < other.y + other.reservedHeight)) {
+          displaced.push(sibling);
+        } else reserve(sibling);
+      }
+      for (const sibling of displaced) {
+        sibling.x = freeX(sibling.x, y, sibling.reservedHeight);
         reserve(sibling);
-        x += step;
       }
     }
     for (const item of ordered) place(item);
